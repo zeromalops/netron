@@ -3380,6 +3380,16 @@ class PacketCapture:
                 voip = ""
             if voip:
                 info = f"{voip}  " + info
+            # TLS ClientHello server_name, read from the real handshake bytes so
+            # the table names the site a session is for.  Only a record that
+            # starts with the TLS handshake type is parsed; anything else stays
+            # unlabelled rather than guessed.
+            try:
+                sni = self._parse_tls_sni(self._payload_bytes(pkt[TCP].payload))
+                if sni:
+                    info += f"  SNI {sni}"
+            except Exception:
+                pass
         elif pkt.haslayer(UDP):
             proto  = "UDP"
             sport, dport = pkt[UDP].sport, pkt[UDP].dport
@@ -6036,6 +6046,10 @@ def dhcp_observe(mac: str, opts: str, vendor_class: str = "") -> dict:
             if mac not in ent["machines"]:
                 ent["machines"].append(mac)
                 del ent["machines"][:-20]
+        # Context for the labelling view: the verbatim option-60 string and when
+        # the signature was last observed.
+        ent["vendor_class"] = (vendor_class or "").strip() or ent.get("vendor_class") or ""
+        ent["last"] = _ts()
     return res
 
 
@@ -6066,6 +6080,10 @@ def dhcp_library_label(signature: str, label: str) -> dict:
             _dhcp_learned[signature] = {"label": label, "added": _ts()}
         else:
             _dhcp_learned.pop(signature, None)
+        # Keep the observed record in step, otherwise the labelling view would
+        # keep listing it as unlabelled until the signature is seen again.
+        if signature in _dhcp_seen:
+            _dhcp_seen[signature]["label"] = label
     dhcp_lib_save()
     return {"ok": True, "signature": signature, "label": label}
 
@@ -8057,7 +8075,13 @@ html[data-theme="light"] .overlay{background:rgba(20,32,46,.45)}
 <!-- DEVICES -->
 <div class="panel" id="panel-devices">
   <div class="sec-hdr"><div class="sec-title">Connected Devices</div>
-    <input class="search" id="dev-search" placeholder="Filter…" oninput="filterDevs()"></div>
+    <div style="display:flex;gap:7px;align-items:center">
+      <button class="btn" onclick="openDhcp()"
+        title="Name unrecognised DHCP fingerprints">🧾 DHCP signatures <span id="dhcp-badge"
+        style="display:none;margin-left:4px;padding:0 5px;border-radius:7px;background:var(--high);
+        color:#fff;font-size:9px"></span></button>
+      <input class="search" id="dev-search" placeholder="Filter…" oninput="filterDevs()">
+    </div></div>
   <div class="tbl-wrap">
     <table><thead><tr>
       <th>Status</th><th>IP</th><th>MAC</th><th>Hostname</th>
@@ -8397,6 +8421,19 @@ html[data-theme="light"] .overlay{background:rgba(20,32,46,.45)}
       <div class="close-btn" onclick="closeTimeline()">✕</div>
     </div>
     <div class="modal-body" id="tl-body"></div>
+  </div>
+</div>
+
+<div class="overlay" id="dhcp-overlay" onclick="if(event.target===this)closeDhcp()">
+  <div class="modal" style="max-width:980px">
+    <div class="modal-hdr">
+      <div>
+        <div class="modal-title">DHCP signature library</div>
+        <div style="font-size:11px;color:var(--muted);margin-top:2px" id="dhcp-sub"></div>
+      </div>
+      <div class="close-btn" onclick="closeDhcp()">✕</div>
+    </div>
+    <div class="modal-body" id="dhcp-body"></div>
   </div>
 </div>
 
@@ -12063,6 +12100,103 @@ function tagAsset(mac, crit){
 
 // restore the saved theme on load
 try{applyTheme(document.documentElement.dataset.theme==="light"?"light":"dark");}catch(e){}
+
+// ── DHCP signature library (operator labelling) ─────────────────────────────
+// Every DHCP fingerprint the engine classified is listed with its real count;
+// one that matched neither the built-in option-60 rules nor the option-55 hints
+// is shown as unlabelled until an operator names it here.
+function openDhcp(){
+  const o=document.getElementById("dhcp-overlay");
+  if(!o) return;
+  o.classList.add("open");
+  el("dhcp-sub","Loading…");
+  loadDhcp();
+}
+function closeDhcp(){
+  const o=document.getElementById("dhcp-overlay");
+  if(o) o.classList.remove("open");
+}
+async function loadDhcp(){
+  try{
+    const r=await fetch("/api/dhcp");
+    if(!r.ok) throw new Error("HTTP "+r.status);
+    renderDhcp(await r.json());
+  }catch(e){
+    const b=document.getElementById("dhcp-body");
+    if(b) b.innerHTML=`<div style="color:var(--muted);font-size:12px">
+      Could not load the DHCP library: ${esc(e.message)}</div>`;
+  }
+}
+function renderDhcp(d){
+  const seen=(d.seen||[]).slice();
+  // Operator labels survive a restart even before that signature is seen again.
+  const have=new Set(seen.map(s=>s.signature));
+  (d.learned||[]).forEach(l=>{
+    if(!have.has(l.signature))
+      seen.push({signature:l.signature,count:0,machines:[],label:l.label||"",learned_only:true});
+  });
+  const labelled=seen.filter(s=>s.label).length;
+  el("dhcp-sub", `${seen.length} signature(s) · ${labelled} labelled · ${d.unlabelled||0} unlabelled`);
+  const badge=document.getElementById("dhcp-badge");
+  if(badge){badge.textContent=d.unlabelled||0;badge.style.display=(d.unlabelled?"inline":"none");}
+  const body=document.getElementById("dhcp-body");
+  if(!body) return;
+  const head=`<div style="font-size:11px;color:var(--muted);margin-bottom:10px;line-height:1.6">
+    Signatures come from DHCP option 55 (parameter request list) or, when that is absent,
+    the option-60 client string. ${(d.vendor_class_rules||[]).length} built-in option-60
+    rules and ${(d.prl_hints||[]).length} option-55 hints are tried first; a signature that
+    matches none stays unlabelled until an operator names it. Labels are stored in
+    <span class="mono">.cache</span> and used for later classifications.</div>`;
+  if(!seen.length){
+    body.innerHTML=head+`<div style="color:var(--muted);font-size:12px;padding:14px 0">
+      No DHCP traffic classified yet — a signature appears here once a client request is observed.</div>`;
+    return;
+  }
+  body.innerHTML=head+`<div class="tbl-wrap"><table><thead><tr>
+      <th>Signature</th><th>Option 60 (client string)</th><th>MACs</th><th>Seen</th>
+      <th>Last seen</th><th>Label</th><th></th></tr></thead><tbody>`+
+    seen.map(s=>`<tr data-sig="${esc(s.signature)}">
+      <td class="mono">${esc(s.signature)}</td>
+      <td class="mono">${s.vendor_class?esc(s.vendor_class):"—"}</td>
+      <td>${s.learned_only?"—":(s.machines||[]).length}</td>
+      <td class="mono">${s.count||0}</td>
+      <td class="mono">${esc(s.last||"—")}</td>
+      <td><input class="search dhcp-in" style="width:190px;padding:3px 7px"
+        value="${esc(s.label||"")}" placeholder="unlabelled"></td>
+      <td style="white-space:nowrap"><button class="btn" onclick="dhcpSave(this)">Save</button></td>
+    </tr>`).join("")+`</tbody></table></div>`;
+}
+async function dhcpSave(btn){
+  const tr=btn.closest("tr"); if(!tr) return;
+  const sig=tr.getAttribute("data-sig")||"";
+  const inp=tr.querySelector(".dhcp-in");
+  const label=(inp?inp.value:"").trim();
+  btn.disabled=true;
+  try{
+    const r=await authFetch("/api/dhcp/label",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({signature:sig,label})});
+    if(!r.ok){
+      const e=await r.json().catch(()=>({}));
+      throw new Error(e.error||("HTTP "+r.status));
+    }
+    // An empty label clears it, which is exactly what the API does.
+    toast({severity:"INFO",title:label?"DHCP label saved":"DHCP label cleared",
+           detail:label?sig+" → "+label:sig});
+    await loadDhcp();
+  }catch(e){
+    toast({severity:"HIGH",title:"Label not saved",detail:e.message});
+  }finally{ btn.disabled=false; }
+}
+async function refreshDhcpBadge(){
+  try{
+    const r=await fetch("/api/dhcp"); if(!r.ok) return;
+    const d=await r.json(), b=document.getElementById("dhcp-badge");
+    if(b){b.textContent=d.unlabelled||0;b.style.display=(d.unlabelled?"inline":"none");}
+  }catch(e){}
+}
+setInterval(refreshDhcpBadge, 60000);
+refreshDhcpBadge();
 
 // Clock
 setInterval(()=>{const e=document.getElementById("hdr-time");if(e)e.textContent=new Date().toLocaleTimeString();},1000);
