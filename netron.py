@@ -1654,14 +1654,19 @@ class NetworkScanner:
                 # Prefer the service name the scan actually saw ("domain"), so
                 # the finding, the Ports panel and the alert use one label.
                 label = service_label(port, info.get("service", "")) or name
+                cv = finding_cvss(port, sev)
                 vulns.append({"port":port,"service":label,"severity":sev,
-                               "description":desc,"version":info.get("version","")})
+                               "description":desc,"version":info.get("version",""),
+                               "cvss":cv["score"],"cvss_vector":cv["vector"],
+                               "cvss_rationale":cv["rationale"]})
         # NoSQL trifecta check
         exposed = [p for p in (6379,27017,9200) if p in open_nums]
         if exposed:
+            cv = finding_cvss(0, "CRITICAL")
             vulns.append({"port":0,"service":"Unauthenticated DB","severity":"CRITICAL",
                           "description":f"NoSQL ports reachable on this host: {exposed} – Netron does not verify whether authentication is enforced",
-                          "version":""})
+                          "version":"","cvss":cv["score"],"cvss_vector":cv["vector"],
+                          "cvss_rationale":cv["rationale"]})
         return vulns
 
 
@@ -2067,6 +2072,21 @@ RULES: Dict[str, dict] = {
         "T1558 Steal or Forge Kerberos Tickets", "Disable RC4 for the account/domain", 1800),
     "KRB_TGS_BURST": _R("Kerberos TGS request burst", "cred", "capture", "HIGH",
         "T1558.003 Kerberoasting", "Review requested SPNs and the source account", 600),
+    "KRB_KERBEROAST": _R("Kerberoastable service ticket requested (RC4)", "cred", "capture", "HIGH",
+        "T1558.003 Kerberoasting", "Review the requested SPN; rotate the service account password", 900),
+    "LDAP_CLEARTEXT_BIND": _R("LDAP simple bind over cleartext", "cred", "capture", "MEDIUM",
+        "T1078 Valid Accounts", "Require LDAPS (636) or SASL with signing for directory binds", 1800),
+    # ── Require Domain Controller audit logs / host policy (reported inactive) ─
+    "KRB_KERBEROAST_ACCOUNT": _R("Kerberoasting against a specific account", "cred", "dc_audit", "HIGH",
+        "T1558.003 Kerberoasting", "Review the account's SPNs; move it to a gMSA" , 600),
+    "KRB_ASREP_ROAST": _R("AS-REP roasting (pre-auth disabled account)", "cred", "dc_audit", "HIGH",
+        "T1558.004 AS-REP Roasting", "Require Kerberos pre-authentication on the account", 600),
+    "LDAP_SIGNING_POLICY": _R("LDAP signing/chan-binding policy not enforced", "cred", "dc_audit", "MEDIUM",
+        "T1557 Adversary-in-the-Middle", "Enforce LDAP signing and channel binding on the DC", 3600),
+    "SMB_SIGNING_POLICY": _R("Domain SMB signing policy not enforced", "lateral", "dc_audit", "MEDIUM",
+        "T1557 Adversary-in-the-Middle", "Enforce SMB signing by group policy on servers and clients", 3600),
+    "NTLM_RELAY_ATTEMPT": _R("NTLM authentication relayed to another host", "cred", "dc_audit", "CRITICAL",
+        "T1557.001 NTLM Relay", "Enable EPA/signing; identify the relay source", 300),
     # ── Web / C2 / policy ────────────────────────────────────────────────────
     "WEB_ODD_PORT": _R("HTTP on non-standard port", "policy", "capture", "LOW",
         "T1571 Non-Standard Port", "Confirm the service is sanctioned", 1800),
@@ -2143,6 +2163,8 @@ class DetectionEngine:
         self._gw_mac    = None
         self._garp      = {}   # src → deque[ts]
         self._dhcp_fp   = {}   # mac → option signature
+        self._dhcp_info = {}   # mac → classified fingerprint (library result)
+        self._ldap_bind = {}   # src → (ts, bind DN)
         self._dns       = {}   # src → deque[(ts, base, label, qtype)]
         self._nx        = {}   # client → deque[ts]
         self._llmnr     = {}   # responder → deque[ts]
@@ -2590,6 +2612,19 @@ class DetectionEngine:
         if dhcp:
             mac = (dhcp.get("mac") or "").upper()
             fp = dhcp.get("opts") or ""
+            if mac and (fp or dhcp.get("vendor_class")):
+                # Classify against the DHCP library and remember the result for
+                # the device view.  Unrecognised signatures stay unlabelled.
+                try:
+                    res = dhcp_observe(mac, fp, dhcp.get("vendor_class", ""))
+                    self._dhcp_info[mac] = {
+                        **res, "ts": _ts(),
+                        "client_name": dhcp.get("client_name", ""),
+                        "prl": fp}
+                    if len(self._dhcp_info) > 2048:
+                        self._dhcp_info.clear()
+                except Exception:
+                    pass
             if mac and fp:
                 prev = self._dhcp_fp.get(mac)
                 self._dhcp_fp[mac] = fp
@@ -2722,10 +2757,20 @@ class DetectionEngine:
             if n >= DET_SMB_SESSIONS:
                 pending.append(("SMB_SESSION_SPIKE", src, "",
                                 f"{n} new SMB sessions in 60s"))
+        ldap = ev.get("ldap")
+        if ldap and ldap.get("op") == "bind" and ldap.get("simple"):
+            dn = (ldap.get("bind_dn") or "").strip()
+            prev = self._ldap_bind.get(src)
+            self._ldap_bind[src] = (now, dn)
+            if not prev or now - prev[0] > 1800 or prev[1] != dn:
+                pending.append(("LDAP_CLEARTEXT_BIND", src, dst,
+                                "LDAP simple bind on port 389 (bind DN %r) — the "
+                                "credential crosses the wire unencrypted"
+                                % (dn or "anonymous/empty")))
         krb = ev.get("krb")
         if krb:
             mtype = int(krb.get("msg_type") or 0)
-            if mtype == 13:                             # TGS-REQ
+            if mtype == 12:                             # TGS-REQ
                 dq = self._krb_tgs.get(src)
                 if dq is None:
                     if len(self._krb_tgs) > 2048:
@@ -2739,6 +2784,18 @@ class DetectionEngine:
             if 23 in (krb.get("etypes") or []):
                 pending.append(("KRB_RC4", src, dst,
                                 f"Kerberos message type {mtype} requests RC4 (etype 23)"))
+            spn = (krb.get("spn") or "").strip()
+            # A TGS-REQ for a service SPN with RC4 is the Kerberoasting pattern:
+            # the ticket is encrypted with the service account's NTLM hash, which
+            # is what makes it crackable offline.  Machine accounts (their name
+            # ends in $) are excluded because their keys rotate automatically.
+            svc = spn.split("@")[0].strip()
+            is_machine = svc.endswith("$") or svc.split("/")[0].endswith("$")
+            if (mtype == 12 and 23 in (krb.get("etypes") or [])
+                    and svc and not is_machine
+                    and self._role(src) != "dc"):
+                pending.append(("KRB_KERBEROAST", src, dst,
+                                f"TGS-REQ for service SPN {spn!r} with RC4 (etype 23)"))
         if ev.get("rpc") == "drsuapi" and self._role(src) != "dc":
             pending.append(("DCERPC_DRSUAPI", src, dst,
                             "DCE/RPC bind to the DRSUAPI interface from a non-DC host"))
@@ -3091,6 +3148,11 @@ class DetectionEngine:
             info["inventory"] = bool(inv)
         return info
 
+    def dhcp_for(self, mac: str) -> dict:
+        """The classified DHCP fingerprint for a MAC (empty when none was seen)."""
+        with self._lk:
+            return dict(self._dhcp_info.get((mac or "").upper(), {}))
+
     # ── Status for the dashboard ─────────────────────────────────────────────
     def status(self) -> dict:
         capture = SCAPY_OK and IS_ROOT
@@ -3115,6 +3177,14 @@ class DetectionEngine:
             elif req == "inventory":
                 if not self._inv_preexisting:
                     active, reason = True, "baseline being learned (no alerts until populated)"
+            elif req == "dc_audit":
+                # Account-level identity events live in the Domain Controller's
+                # audit log.  Without a collector for it these rules are listed
+                # as inactive with the reason - never faked from traffic.
+                active, reason = False, (
+                    "needs Domain Controller audit logs (Kerberos 4768/4769, "
+                    "LDAP/SMB signing policy, NTLM relay events), which this "
+                    "host cannot read")
             rules.append({"id": rid, "title": r["title"], "severity": r["severity"],
                           "attack": r["attack"], "action": r["action"],
                           "family": r["family"], "requires": req,
@@ -3416,6 +3486,10 @@ class PacketCapture:
                     krb = self._parse_krb(load)
                     if krb:
                         ev["krb"] = krb
+                if 389 in (sport, dport):
+                    ldap = self._parse_ldap(load)
+                    if ldap:
+                        ev["ldap"] = ldap
                 if self.DRSUAPI_UUID in load:
                     ev["rpc"] = "drsuapi"
                 if load[:1] == b"\x16":
@@ -3453,6 +3527,7 @@ class PacketCapture:
             if pkt.haslayer(BOOTP):
                 b = pkt[BOOTP]
                 msg_type, sig, router = 0, [], ""
+                vendor_class, client_name = "", ""
                 if pkt.haslayer(DHCP):
                     for opt in (pkt[DHCP].options or []):
                         if not isinstance(opt, tuple) or len(opt) < 2:
@@ -3465,11 +3540,21 @@ class PacketCapture:
                                 sig = list(val) if isinstance(val, (bytes, list)) else []
                             elif key == "router":
                                 router = ".".join(str(x) for x in val) if isinstance(val, (list, tuple)) else str(val)
+                            elif key in ("vendor_class_id", 60):
+                                vendor_class = (val.decode("latin-1", "ignore")
+                                                if isinstance(val, (bytes, bytearray))
+                                                else str(val))[:120]
+                            elif key in ("hostname", 12):
+                                client_name = (val.decode("latin-1", "ignore")
+                                               if isinstance(val, (bytes, bytearray))
+                                               else str(val))[:80]
                         except (TypeError, ValueError):
                             continue
                 ev["dhcp"] = {"msg_type": msg_type,
                               "mac": bytes(b.chaddr[:6]).hex(":").upper(),
                               "opts": ",".join(str(int(x)) for x in sig),
+                              "vendor_class": vendor_class,
+                              "client_name": client_name,
                               "router": router, "size": len(load)}
             return ev
 
@@ -3585,16 +3670,69 @@ class PacketCapture:
             ln = int.from_bytes(b[i:i + n], "big"); i += n
         body = b[i:i + ln]
         etypes: List[int] = []
+        spn = ""
         for tag, val in self._der_seq(body):
             if tag == 0xa4 and mtype in (10, 12):     # KDC-REQ-BODY
                 for t2, v2 in self._der_seq(val):
-                    if t2 == 0xa7:                    # etype [7] SEQUENCE OF INTEGER
+                    # KDC-REQ-BODY: nonce is [7] (0x87), the encryption type
+                    # list is [8] (0xa8, an implicit SEQUENCE OF INTEGER).
+                    if t2 == 0xa8:
                         etypes.extend(self._der_ints(v2))
+                    elif t2 == 0xa3:                  # sname [3] Name
+                        if not spn:
+                            spn = self._first_der_string(v2)
             elif tag == 0xa6 and mtype in (11, 13):   # EncryptedData
                 for t2, v2 in self._der_seq(val):
                     if t2 == 0xa0:                    # etype [0]
                         etypes.extend(self._der_ints(v2))
-        return {"msg_type": mtype, "etypes": etypes}
+        return {"msg_type": mtype, "etypes": etypes, "spn": spn}
+
+    @classmethod
+    def _first_der_string(cls, b: bytes, depth: int = 0) -> str:
+        """First KerberosString (GENERALString / UTF8String / IA5String) in a
+        DER element, searched through the SEQUENCE nesting a Name uses."""
+        try:
+            items = cls._der_items(b)
+        except Exception:
+            return ""
+        for tag, val in items:
+            if tag in (0x1b, 0x0c, 0x16):
+                s = val.decode("utf-8", "ignore")
+                if s:
+                    return s
+            elif depth < 5 and tag in (0x30, 0xa0, 0xa1, 0xa3):
+                s = cls._first_der_string(val, depth + 1)
+                if s:
+                    return s
+        return ""
+
+    def _parse_ldap(self, load: bytes) -> Optional[dict]:
+        """Minimal LDAPMessage parser: only the BindRequest, which is what the
+        signing/cleartext-bind question needs.  Returns {"op", "bind_dn",
+        "simple"} or None when the payload is not a bind."""
+        if not load or load[0] != 0x30:
+            return None
+        try:
+            items = self._der_seq(load)
+        except Exception:
+            return None
+        if len(items) < 2 or items[0][0] != 0x02:
+            return None
+        op, val = items[1]
+        if op != 0x60:                    # bindRequest [APPLICATION 0]
+            return None
+        bind_dn, simple = "", False
+        fields = self._der_items(val)
+        if len(fields) == 1 and fields[0][0] == 0x30:
+            # LDAP uses IMPLICIT tagging, but some encoders wrap the SEQUENCE;
+            # accept both rather than silently seeing no bind fields.
+            fields = self._der_items(fields[0][1])
+        for t, v in fields:
+            if t == 0x04:
+                bind_dn = v.decode("utf-8", "ignore")[:120]
+            elif t == 0x80:               # authentication: simple [0]
+                simple = True
+        return {"op": "bind", "bind_dn": bind_dn, "simple": simple}
 
     @staticmethod
     def _parse_tls_sni(load: bytes) -> str:
@@ -3844,6 +3982,16 @@ class NetworkMonitor:
                        if now - _parse_ts(devices[ip].get("vuln_scanned")) >= VULN_INTERVAL]
         if not targets:
             return
+        # Only authorized targets are ever scanned.  scope_allows() records the
+        # refusal, so leaving the scope is visible instead of silent.
+        allowed = []
+        for ip in targets:
+            ok, _why = scope_allows(ip)
+            if ok:
+                allowed.append(ip)
+        targets = allowed
+        if not targets:
+            return
         # Don't double-scan a host the deep-scan pool is working on.
         with self._inflight_lock:
             busy = set(self._inflight)
@@ -3884,10 +4032,14 @@ class NetworkMonitor:
                 except Exception:
                     vulns = dev.get("vulnerabilities") or []
             dev["open_ports"]      = merged
+            # Findings and ports come from the same sweep, so the panel never
+            # shows a count that disagrees with the findings list.
+            dev["vulnerabilities"]  = vulns
             dev["vuln_count"]       = len(vulns)
             dev["vuln_scanned"]     = _ts()
             dev["last_seen"]        = _ts()
             snap = dict(dev)
+        session_note_findings(ip, snap, vulns)
         DETECT.observe_ports(ip, merged)
         socketio.emit("device_update", snap)
 
@@ -4258,6 +4410,55 @@ class NetworkMonitor:
                 if any(x in val for x in ("nas","storage","diskstation","readynas")):
                     final_dtype = "NAS / Server"; break
 
+        # 6b. Passive fingerprint confidence: every independent signal is
+        #     weighted, and the reported percentage is the share of that weight
+        #     which agrees with the OS verdict.  The list of signals is kept so
+        #     the number is explainable, not a magic confidence.
+        fp_evidence: List[Tuple[str, float, str]] = []
+        _os_v, _conf_v = infer_os_from_vendor(vendor, dtype)
+        if _os_v and os_family(_os_v):
+            fp_evidence.append((os_family(_os_v), 3.0, "OUI vendor implies %s" % _os_v))
+        if nmap_os and os_family(nmap_os):
+            fp_evidence.append((os_family(nmap_os), 4.0, "nmap -O matched %s" % nmap_os))
+        for _pat, _osn, _x, _cf in HOSTNAME_OS_PATTERNS:
+            if hostname and _pat.search(hostname):
+                if os_family(_osn):
+                    fp_evidence.append((os_family(_osn), 2.0,
+                                        "hostname pattern implies %s" % _osn))
+                break
+        _open_set = set()
+        for _p, _i in (open_ports or {}).items():
+            try:
+                if isinstance(_i, dict) and _i.get("state") == "open":
+                    _open_set.add(int(_p))
+            except (TypeError, ValueError):
+                continue
+        if {135, 139, 445} & _open_set:
+            fp_evidence.append(("Windows", 2.5, "SMB ports 135/139/445 open"))
+        if 3389 in _open_set:
+            fp_evidence.append(("Windows", 2.0, "RDP 3389 open"))
+        if 62078 in _open_set:
+            fp_evidence.append(("Apple", 2.0, "lockdownd 62078 open"))
+        if 5555 in _open_set:
+            fp_evidence.append(("Android", 2.0, "ADB 5555 open"))
+        if 548 in _open_set:
+            fp_evidence.append(("Apple", 1.5, "AFP 548 open"))
+        if banner.get("server"):
+            _sv = str(banner["server"]).lower()
+            if any(x in _sv for x in ("linux", "ubuntu", "debian", "openwrt", "dd-wrt")):
+                fp_evidence.append(("Linux", 2.0, "HTTP server banner: %s" % banner["server"]))
+            elif "windows" in _sv or "iis" in _sv:
+                fp_evidence.append(("Windows", 2.0, "HTTP server banner: %s" % banner["server"]))
+        if ttl:
+            _ttl_os, _ = _os_from_ttl(ttl)
+            if os_family(_ttl_os):
+                fp_evidence.append((os_family(_ttl_os), 1.0, "TTL %d" % ttl))
+        _dhcp_info = DETECT.dhcp_for(mac) if "DETECT" in globals() else {}
+        if _dhcp_info.get("label") and os_family(_dhcp_info["label"]):
+            fp_evidence.append((os_family(_dhcp_info["label"]), 2.0,
+                                "DHCP fingerprint: %s" % _dhcp_info["label"]))
+        _fp = fingerprint_confidence(final_os, fp_evidence)
+
         # 7. Vulnerabilities
         vulns = self.scanner.assess_vulns(open_ports)
 
@@ -4304,6 +4505,10 @@ class NetworkMonitor:
                 "open_ports":  open_ports,
                 "vulnerabilities": vulns,
                 "vuln_count":  len(vulns),
+                "os_confidence": _fp["confidence"],
+                "os_evidence":   _fp["agree"],
+                "os_contradictions": _fp["contradict"],
+                "dhcp": _dhcp_info,
                 "vuln_scanned": _ts(),
                 # When the expensive identification last completed, so the
                 # sweep can skip re-identifying this device every cycle.
@@ -4323,6 +4528,7 @@ class NetworkMonitor:
         # Port-open alerts are derived from the same set the panels show.
         DETECT.observe_ports(ip, open_ports)
 
+        session_note_findings(ip, dict(entry), vulns)
         crit = [v for v in vulns if v["severity"] in ("CRITICAL","HIGH")]
         if crit:
             add_alert(ip, "Critical Vulnerabilities",
@@ -4693,6 +4899,1465 @@ def require_auth(fn):
             return jsonify({"error": "unauthorized – missing/invalid X-NS-Auth token"}), 403
         return fn(*args, **kwargs)
     return wrapper
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SECURITY WORKFLOW
+#  Scope allowlist · CVSS v3.1 scoring · scan sessions · remediation tracker ·
+#  report export (HTML/PDF) · per-host trends · ATT&CK coverage
+#
+#  Everything below is computed from data this process collected itself.  CVSS
+#  base scores are calculated from the metric vector each finding carries (the
+#  vectors are an exposure judgement and are printed with every finding, so a
+#  reviewer can disagree with them); no CVE id is ever invented.  Reports quote
+#  only findings that were actually observed, together with when they were last
+#  seen.
+# ─────────────────────────────────────────────────────────────────────────────
+
+SCOPE_PATH = os.environ.get("NETRON_SCOPE_FILE",
+                            os.path.join(_STATE_DIR, "netron-scope.json"))
+_scope_lock = threading.Lock()
+_scope_cache = {"nets": [], "source": "", "loaded": 0.0,
+                "refusals": [], "n_refused": 0}
+
+
+def _scope_parse(text: str) -> List[str]:
+    """CIDR list from a comma/space separated string.  A bare address becomes
+    a /32 (or /128) so an operator can allow one host."""
+    nets: List[str] = []
+    for part in re.split(r"[,\s]+", text or ""):
+        part = part.strip()
+        if not part:
+            continue
+        if "/" not in part:
+            part += "/128" if ":" in part else "/32"
+        try:
+            nets.append(str(ipaddress.ip_network(part, strict=False)))
+        except ValueError:
+            log.warning("[scope] ignoring invalid network %r", part)
+    return nets
+
+
+def scope_load(force: bool = False) -> Tuple[List[str], str]:
+    """Authorized targets: NETRON_SCOPE, then the scope file, else the detected
+    local subnet.  Returns (networks, source-label)."""
+    now = time.time()
+    with _scope_lock:
+        if not force and _scope_cache["loaded"] and now - _scope_cache["loaded"] < 30:
+            return list(_scope_cache["nets"]), _scope_cache["source"]
+    nets: List[str] = []
+    source = ""
+    env = (os.environ.get("NETRON_SCOPE") or "").strip()
+    if env:
+        nets, source = _scope_parse(env), "NETRON_SCOPE"
+    if not nets:
+        try:
+            with open(SCOPE_PATH, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            raw = data.get("allow") if isinstance(data, dict) else data
+            if isinstance(raw, str):
+                raw = [raw]
+            nets = _scope_parse(",".join(str(x) for x in (raw or [])))
+            if nets:
+                source = "scope file"
+        except (OSError, ValueError):
+            pass
+    if not nets:
+        try:
+            _net, cidr = get_local_network()
+            if cidr:
+                nets, source = [cidr], "detected local subnet"
+        except Exception:
+            pass
+    with _scope_lock:
+        _scope_cache.update(nets=nets, source=source, loaded=now)
+        return list(nets), source
+
+
+def scope_allows(ip: str) -> Tuple[bool, str]:
+    """Only addresses inside the authorized scope are ever scanned.  Every
+    refusal is recorded (target + reason) so an operator can prove a scan did
+    not leave the approved range."""
+    ip = (ip or "").strip()
+    nets, source = scope_load()
+    if not ip:
+        return False, "empty target"
+    if not nets:
+        return False, "no authorized scope configured (set NETRON_SCOPE)"
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False, "%s is not an IP address" % ip
+    for n in nets:
+        try:
+            if addr in ipaddress.ip_network(n, strict=False):
+                return True, ""
+        except ValueError:
+            continue
+    reason = "%s is outside the authorized scope (%s; source: %s)" % (
+        ip, ", ".join(nets[:4]), source or "unknown")
+    with _scope_lock:
+        r = _scope_cache["refusals"]
+        r.append({"ts": _ts(), "target": ip, "reason": reason})
+        del r[:-50]
+        _scope_cache["n_refused"] += 1
+    log.warning("[scope] refused %s: %s", ip, reason)
+    return False, reason
+
+
+def scope_snapshot() -> dict:
+    nets, source = scope_load()
+    with _scope_lock:
+        return {"allow": nets, "source": source, "enforced": True,
+                "file": SCOPE_PATH, "refusals": list(_scope_cache["refusals"])[-20:],
+                "refused_total": _scope_cache["n_refused"]}
+
+
+# ── CVSS v3.1 base score (spec formula, no shortcuts) ────────────────────────
+_CVSS_W = {
+    "AV": {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20},
+    "AC": {"L": 0.77, "H": 0.44},
+    "PR": {"N": 0.85, "L": 0.62, "H": 0.27},      # scope unchanged
+    "PRC": {"N": 0.85, "L": 0.68, "H": 0.50},     # scope changed
+    "UI": {"N": 0.85, "R": 0.62},
+    "C": {"H": 0.56, "L": 0.22, "N": 0.0},
+    "I": {"H": 0.56, "L": 0.22, "N": 0.0},
+    "A": {"H": 0.56, "L": 0.22, "N": 0.0},
+}
+
+
+def cvss_parse(vector: str) -> dict:
+    out = {}
+    for part in (vector or "").split("/"):
+        if ":" in part:
+            k, v = part.split(":", 1)
+            out[k.strip().upper()] = v.strip().upper()
+    return out
+
+
+def _cvss_roundup(x: float) -> float:
+    """CVSS v3.1 Roundup(): one decimal, always rounded up."""
+    int_input = int(round(x * 100000))
+    if int_input % 10000 == 0:
+        return int_input / 100000.0
+    return (math.floor(int_input / 10000) + 1) / 10.0
+
+
+def cvss_base_score(vector: str) -> float:
+    """Base score from the vector, exactly as defined in the CVSS v3.1 spec."""
+    m = cvss_parse(vector)
+    try:
+        changed = m["S"] == "C"
+        iss = (1 - (1 - _CVSS_W["C"][m["C"]])
+                   * (1 - _CVSS_W["I"][m["I"]])
+                   * (1 - _CVSS_W["A"][m["A"]]))
+        if changed:
+            impact = 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02) ** 15
+        else:
+            impact = 6.42 * iss
+        exploitable = (8.22 * _CVSS_W["AV"][m["AV"]] * _CVSS_W["AC"][m["AC"]]
+                       * (_CVSS_W["PRC"] if changed else _CVSS_W["PR"])[m["PR"]]
+                       * _CVSS_W["UI"][m["UI"]])
+    except KeyError:
+        return 0.0
+    if impact <= 0:
+        return 0.0
+    if changed:
+        return _cvss_roundup(min(1.08 * (impact + exploitable), 10.0))
+    return _cvss_roundup(min(impact + exploitable, 10.0))
+
+
+# Exposure vector per service.  These are base-metric judgements about what an
+# exposed instance of the service allows an unauthenticated network attacker to
+# do - deliberately printed next to every finding so it can be reviewed.  They
+# are NOT CVSS scores copied from a CVE.
+CVSS_PROFILES: Dict[int, Tuple[str, str]] = {
+    21:   ("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
+           "FTP carries credentials in clear text; write access depends on the server"),
+    22:   ("AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+           "SSH needs credentials; the score reflects a compromised or weak account, not a pre-auth bug"),
+    23:   ("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+           "Telnet sends the session and credentials in clear text to anyone on the path"),
+    25:   ("AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:L/A:N",
+           "SMTP exposure: relay misuse and address harvesting"),
+    53:   ("AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+           "An open resolver answers queries from anyone"),
+    80:   ("AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:L/A:N",
+           "Plain HTTP can be read or altered by an on-path attacker (needs the user to browse)"),
+    110:  ("AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N",
+           "POP3 without TLS exposes credentials and mail to an on-path attacker"),
+    135:  ("AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+           "MS-RPC is a pre-auth attack surface but exploitation depends on the exposed interface"),
+    139:  ("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+           "NetBIOS/SMB relay and enumeration surface, reachable unauthenticated"),
+    143:  ("AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N",
+           "IMAP without TLS exposes credentials and mail to an on-path attacker"),
+    161:  ("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+           "SNMP v1/v2c community strings grant read access to device state and config"),
+    389:  ("AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+           "LDAP enumeration, including cleartext simple binds"),
+    443:  ("AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N",
+           "TLS endpoint: risk is configuration (protocol version, certificate), not the port itself"),
+    445:  ("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+           "SMB is the classic pre-auth remote-execution surface on a LAN"),
+    512:  ("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+           "rexec is legacy plaintext remote execution"),
+    513:  ("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+           "rlogin trusts host-based authentication and sends credentials in clear text"),
+    514:  ("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+           "rsh has no authentication beyond the source address"),
+    1433: ("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+           "An exposed SQL Server can be brute-forced and enumerates schema on any accepted login"),
+    1521: ("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+           "An exposed Oracle listener answers TNS handshakes from the network"),
+    2375: ("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+           "The Docker API is unauthenticated by default and equals root on the host"),
+    3306: ("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+           "MySQL exposed to the network: brute-force and data access on accepted logins"),
+    3389: ("AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+           "RDP needs credentials; a vulnerable build can be reached pre-auth (BlueKeep-class)"),
+    5432: ("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+           "PostgreSQL exposed to the network: brute-force and data access on accepted logins"),
+    5900: ("AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+           "VNC often runs with a shared or empty password and no transport encryption"),
+    5984: ("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+           "CouchDB's admin API is reachable over HTTP; unauthenticated instances allow config writes"),
+    5985: ("AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
+           "WinRM needs credentials, but every accepted login is remote code execution"),
+    5986: ("AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
+           "WinRM over TLS still grants remote execution on accepted logins"),
+    6379: ("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+           "Redis without auth allows CONFIG SET, which is used for code execution"),
+    8080: ("AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:L/A:N",
+           "Alternate plain HTTP port: content and credentials readable on the path"),
+    8086: ("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
+           "InfluxDB's HTTP API is frequently deployed without authentication"),
+    8443: ("AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N",
+           "Alternate TLS port: risk is TLS configuration, not the port itself"),
+    9200: ("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+           "Elasticsearch exposes indices (and often cluster actions) over HTTP"),
+    11211:("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+           "Memcached has no authentication; anything cached is readable"),
+    27017:("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+           "MongoDB is often deployed without auth and exposes whole databases"),
+}
+
+
+def finding_cvss(port: int, severity: str = "") -> dict:
+    """CVSS v3.1 base score for an exposure finding.  The score is computed from
+    the profile vector; when a port has no profile the vector is chosen from the
+    finding's severity and flagged as generic."""
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        port = 0
+    prof = CVSS_PROFILES.get(port)
+    generic = False
+    if prof is None:
+        vector = {
+            "CRITICAL": "AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+            "HIGH":     "AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
+            "MEDIUM":   "AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:L/A:N",
+        }.get(severity, "AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N")
+        rationale = "generic exposure vector for a %s finding on port %d" % (
+            (severity or "LOW"), port)
+        generic = True
+    else:
+        vector, rationale = prof
+    return {"score": cvss_base_score(vector), "vector": "CVSS:3.1/" + vector,
+            "rationale": rationale, "generic": generic,
+            "basis": "exposure assessment (base metrics assigned by Netron, not a CVE score)"}
+
+
+# ── Scan sessions + findings-to-remediation tracker ─────────────────────────
+SESSIONS_PATH = os.environ.get("NETRON_SESSIONS",
+                               os.path.join(_STATE_DIR, "netron-sessions.json"))
+REM_STATES = ("open", "acknowledged", "in_progress", "fixed", "risk_accepted")
+_ses_lock = threading.Lock()
+_ses = {"sessions": []}
+_ses_loaded = False
+_ses_last_save = 0.0
+SES_MAX = 20
+
+
+def _ses_load() -> None:
+    global _ses_loaded
+    with _ses_lock:
+        if _ses_loaded:
+            return
+        _ses_loaded = True
+        try:
+            with open(SESSIONS_PATH, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data.get("sessions"), list):
+                _ses["sessions"] = [s for s in data["sessions"]
+                                    if isinstance(s, dict) and s.get("id")]
+        except (OSError, ValueError):
+            pass
+
+
+def _ses_save(force: bool = False) -> None:
+    global _ses_last_save
+    with _ses_lock:
+        now = time.time()
+        if not force and now - _ses_last_save < 10:
+            return
+        _ses_last_save = now
+        try:
+            os.makedirs(os.path.dirname(SESSIONS_PATH), exist_ok=True)
+            tmp = SESSIONS_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"version": 1, "sessions": _ses["sessions"][-SES_MAX:]},
+                          fh, indent=1, sort_keys=True)
+            os.replace(tmp, SESSIONS_PATH)
+        except OSError as e:
+            log.warning("[Netron] session save failed: %s", e)
+
+
+def _ses_current(name: str = "") -> dict:
+    """The open session, created on first use so findings always have a home."""
+    _ses_load()
+    with _ses_lock:
+        for s in _ses["sessions"]:
+            if s.get("status") == "open":
+                return s
+        s = {"id": "S-" + datetime.now().strftime("%Y%m%d-%H%M%S"),
+             "name": name or ("Session " + datetime.now().strftime("%Y-%m-%d %H:%M")),
+             "created": _ts(), "updated": _ts(), "status": "open",
+             "scope": [], "findings": {}, "note": ""}
+        nets, source = scope_load()
+        s["scope"], s["scope_source"] = nets, source
+        _ses["sessions"].append(s)
+        del _ses["sessions"][:-SES_MAX]
+    _ses_save(force=True)
+    return s
+
+
+def session_close(sid: str = "", name: str = "") -> dict:
+    """Close the session so its report is a stable snapshot, and open a new one."""
+    _ses_load()
+    with _ses_lock:
+        target = None
+        for s in _ses["sessions"]:
+            if s.get("id") == sid or (not sid and s.get("status") == "open"):
+                target = s
+                break
+        if target is None:
+            return {"error": "session not found"}
+        target["status"] = "closed"
+        target["updated"] = _ts()
+        if name:
+            target["name"] = name
+        closed = {"id": target["id"], "name": target["name"]}
+    _ses_save(force=True)
+    _ses_current()
+    return {"ok": True, "closed": closed}
+
+
+def _finding_key(ip: str, port, service: str) -> str:
+    return "%s|%s|%s" % (ip, port, (service or "").strip().lower())
+
+
+def session_note_findings(ip: str, dev: dict, vulns: List[dict]) -> None:
+    """Record what a sweep actually observed.  A finding keeps its identity
+    (host+port+service), so its remediation state survives re-scans; findings a
+    later sweep no longer sees are kept but flagged as not observed."""
+    _ses_load()
+    s = _ses_current()
+    seen = set()
+    with _ses_lock:
+        findings = s.setdefault("findings", {})
+        for v in vulns or []:
+            key = _finding_key(ip, v.get("port", 0), v.get("service", ""))
+            seen.add(key)
+            cv = finding_cvss(v.get("port", 0), v.get("severity", ""))
+            ent = findings.get(key)
+            if ent is None:
+                ent = {"key": key, "ip": ip, "port": v.get("port", 0),
+                       "service": v.get("service", ""), "first_seen": _ts(),
+                       "state": "open", "owner": "", "note": "",
+                       "history": [], "observed": 0}
+                findings[key] = ent
+            ent.update({
+                "severity": v.get("severity", "LOW"),
+                "description": v.get("description", ""),
+                "version": v.get("version", "") or "",
+                "cvss": cv["score"], "cvss_vector": cv["vector"],
+                "cvss_rationale": cv["rationale"],
+                "hostname": dev.get("hostname", "") or "",
+                "mac": dev.get("mac", "") or "",
+                "vendor": dev.get("vendor", "") or "",
+                "device_type": dev.get("device_type", "") or "",
+                "last_seen": _ts(), "present": True,
+            })
+            ent["observed"] = int(ent.get("observed") or 0) + 1
+        for key, ent in findings.items():
+            if ent.get("ip") == ip and key not in seen and ent.get("present"):
+                ent["present"] = False
+                ent["absent_since"] = _ts()
+        s["updated"] = _ts()
+        if not s.get("scope"):
+            s["scope"], s["scope_source"] = scope_load()
+    _ses_save()
+
+
+def session_remediation(sid: str, key: str, state: str = "", note: str = "",
+                        owner: str = "") -> dict:
+    """Move one finding along the remediation workflow, keeping an audit trail."""
+    state = (state or "").strip().lower()
+    if state and state not in REM_STATES:
+        return {"error": "state must be one of " + ", ".join(REM_STATES)}
+    _ses_load()
+    with _ses_lock:
+        sess = None
+        for s in _ses["sessions"]:
+            if s.get("id") == sid:
+                sess = s
+                break
+        if sess is None:
+            return {"error": "session not found"}
+        ent = (sess.get("findings") or {}).get(key)
+        if ent is None:
+            return {"error": "finding not found in session"}
+        before = {"state": ent.get("state"), "owner": ent.get("owner"),
+                  "note": ent.get("note")}
+        if state:
+            ent["state"] = state
+        if owner:
+            ent["owner"] = owner.strip()[:80]
+        if note:
+            ent["note"] = note.strip()[:600]
+        ent["updated"] = _ts()
+        hist = ent.setdefault("history", [])
+        hist.append({"ts": ent["updated"], "from": before, "to": {
+            "state": ent.get("state"), "owner": ent.get("owner"),
+            "note": ent.get("note")}})
+        del hist[:-50]
+        sess["updated"] = _ts()
+        out = dict(ent)
+    _ses_save(force=True)
+    return {"ok": True, "finding": out}
+
+
+def sessions_snapshot() -> dict:
+    _ses_load()
+    _ses_current()
+    with _ses_lock:
+        rows = []
+        for s in _ses["sessions"]:
+            f = s.get("findings") or {}
+            by_state = {st: 0 for st in REM_STATES}
+            for ent in f.values():
+                st = ent.get("state") or "open"
+                by_state[st] = by_state.get(st, 0) + 1
+            rows.append({"id": s.get("id"), "name": s.get("name"),
+                         "created": s.get("created"), "updated": s.get("updated"),
+                         "status": s.get("status"), "findings": len(f),
+                         "by_state": by_state, "scope": s.get("scope") or [],
+                         "scope_source": s.get("scope_source", "")})
+        rows.sort(key=lambda r: r.get("created") or "", reverse=True)
+        current = next((r["id"] for r in rows if r["status"] == "open"), "")
+        return {"sessions": rows, "current": current, "states": list(REM_STATES)}
+
+
+def session_report(sid: str = "") -> dict:
+    """Everything the report needs, assembled from the session and the live
+    device table.  Host attributes are read now, findings are the session's."""
+    _ses_load()
+    with _ses_lock:
+        sess = None
+        for s in _ses["sessions"]:
+            if s.get("id") == sid or (not sid and s.get("status") == "open"):
+                sess = s
+                break
+        if sess is None:
+            return {}
+        findings = [dict(v) for v in (sess.get("findings") or {}).values()]
+        sess = {"id": sess.get("id"), "name": sess.get("name"),
+                "created": sess.get("created"), "status": sess.get("status"),
+                "scope": sess.get("scope") or [], "scope_source": sess.get("scope_source", "")}
+    order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+    findings.sort(key=lambda f: (order.get(f.get("severity"), 9),
+                                 float(f.get("cvss") or 0) * -1, f.get("ip", ""),
+                                 int(f.get("port") or 0)))
+    by_sev = {k: 0 for k in order}
+    by_state = {k: 0 for k in REM_STATES}
+    for f in findings:
+        by_sev[f.get("severity") or "LOW"] = by_sev.get(f.get("severity") or "LOW", 0) + 1
+        by_state[f.get("state") or "open"] = by_state.get(f.get("state") or "open", 0) + 1
+    scores = [float(f.get("cvss") or 0) for f in findings if f.get("cvss")]
+    with _lock:
+        hosts = []
+        for ip, d in devices.items():
+            inv = inventory_get(d.get("mac") or "")
+            hosts.append({"ip": ip, "hostname": d.get("hostname", ""),
+                          "mac": d.get("mac", ""), "vendor": d.get("vendor", ""),
+                          "device_type": d.get("device_type", ""),
+                          "os": d.get("os", ""),
+                          "os_confidence": d.get("os_confidence", 0),
+                          "status": d.get("status", ""),
+                          "ports": len([1 for i in (d.get("open_ports") or {}).values()
+                                        if isinstance(i, dict) and i.get("state") == "open"]),
+                          "criticality": inv.get("criticality", ""),
+                          "tags": inv.get("tags", [])})
+    hosts.sort(key=lambda h: (-int(h.get("criticality") == "CRITICAL"),
+                              -int(h.get("criticality") == "HIGH"), h["ip"]))
+    det = DETECT.status()
+    inactive_rules = [r for r in det["rules"] if not r["active"]]
+    return {
+        "session": sess, "generated": _ts(), "version": VERSION,
+        "host_name": platform.node(), "scope": scope_snapshot(),
+        "summary": {"findings": len(findings), "by_severity": by_sev,
+                    "by_state": by_state, "hosts": len(hosts),
+                    "cvss_max": max(scores) if scores else 0.0,
+                    "cvss_avg": round(sum(scores) / len(scores), 1) if scores else 0.0,
+                    "remediation_open": sum(1 for f in findings
+                                            if (f.get("state") or "open") not in
+                                            ("fixed", "risk_accepted"))},
+        "findings": findings, "hosts": hosts,
+        "detection": {"capture": det["capture"], "rules_total": len(det["rules"]),
+                      "rules_active": sum(1 for r in det["rules"] if r["active"]),
+                      "inactive": [{"title": r["title"], "reason": r["reason"],
+                                    "attack": r["attack"]} for r in inactive_rules]},
+        "attack": attack_coverage()["techniques"],
+    }
+
+
+def _pdf_escape(s: str) -> str:
+    return (s or "").replace("\\", r"\\").replace("(", r"\(").replace(")", r"\)")
+
+
+class _PdfWriter:
+    """Minimal PDF 1.4 writer (Courier only).
+
+    Courier is used deliberately: every glyph is exactly 0.6 em wide, so table
+    columns and line wrapping are exact instead of estimated, and no text can
+    overflow the page.
+    """
+
+    PAGE_W, PAGE_H = 595.0, 842.0       # A4 in points
+    MARGIN = 40.0
+    CHAR_W = 0.6                         # Courier advance width in em
+
+    def __init__(self):
+        self.pages: List[List[str]] = []
+        self._page()
+
+    def _page(self) -> None:
+        self.ops: List[str] = []
+        self.pages.append(self.ops)
+        self.y = self.PAGE_H - self.MARGIN
+
+    def new_page(self) -> None:
+        self._page()
+
+    def text(self, x: float, y: float, s: str, size: float = 9.0,
+             bold: bool = False) -> None:
+        font = "F2" if bold else "F1"
+        self.ops.append("BT /%s %.3f Tf 1 0 0 1 %.2f %.2f Tm (%s) Tj ET"
+                        % (font, size, x, y, _pdf_escape(s)))
+
+    def hline(self, y: float, x1: float = 40.0, x2: float = 555.0,
+              width: float = 0.5) -> None:
+        self.ops.append("%.2f w %.2f %.2f m %.2f %.2f l S" % (width, x1, y, x2, y))
+
+    def wrap(self, s: str, size: float, width: float = PAGE_W - 2 * MARGIN) -> List[str]:
+        """Hard-wrap by character count (exact for Courier)."""
+        n = max(8, int(width / (size * self.CHAR_W)))
+        out: List[str] = []
+        for para in str(s).split("\n"):
+            line = ""
+            for word in para.split(" "):
+                while len(word) > n:
+                    if line:
+                        out.append(line)
+                        line = ""
+                    out.append(word[:n])
+                    word = word[n:]
+                if not line:
+                    line = word
+                elif len(line) + 1 + len(word) <= n:
+                    line += " " + word
+                else:
+                    out.append(line)
+                    line = word
+            out.append(line)
+        return out
+
+    def write(self, s: str, size: float = 9.0, bold: bool = False,
+              indent: float = 0.0, gap: float = 12.0) -> None:
+        width = self.PAGE_W - 2 * self.MARGIN - indent
+        for line in self.wrap(s, size, width):
+            if self.y < self.MARGIN + 30:
+                self.new_page()
+            self.text(self.MARGIN + indent, self.y, line, size, bold)
+            self.y -= gap
+
+    def row(self, cols: List[Tuple[str, float]], size: float = 8.0,
+            bold: bool = False, gap: float = 11.0) -> None:
+        if self.y < self.MARGIN + 30:
+            self.new_page()
+        x = self.MARGIN
+        for txt, width in cols:
+            n = max(3, int(width / (size * self.CHAR_W)))
+            self.text(x, self.y, str(txt)[:n], size, bold)
+            x += width
+        self.y -= gap
+
+    def build(self) -> bytes:
+        objs: List[bytes] = []
+        page_ids = []
+        # 1 catalog, 2 page tree, 3/4 fonts, then (content, page) per page
+        next_id = 5
+        for ops in self.pages:
+            content_id = next_id
+            page_id = next_id + 1
+            next_id += 2
+            stream = "\n".join(ops).encode("latin-1", "replace")
+            objs.append(b"<< /Length %d >>\nstream\n" % len(stream) + stream +
+                        b"\nendstream")
+            objs.append(("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.0f %.0f] "
+                         "/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> "
+                         "/Contents %d 0 R >>" % (self.PAGE_W, self.PAGE_H, content_id)
+                         ).encode("latin-1"))
+            page_ids.append(page_id)
+        head = [b"<< /Type /Catalog /Pages 2 0 R >>"]
+        head.append(("<< /Type /Pages /Kids [%s] /Count %d >>"
+                     % (" ".join("%d 0 R" % i for i in page_ids), len(page_ids))
+                     ).encode("latin-1"))
+        head.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier "
+                    b"/Encoding /WinAnsiEncoding >>")
+        head.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold "
+                    b"/Encoding /WinAnsiEncoding >>")
+        allobjs = head + objs
+        out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+        offsets = [0]
+        for i, body in enumerate(allobjs, start=1):
+            offsets.append(len(out))
+            out += ("%d 0 obj\n" % i).encode("latin-1") + body + b"\nendobj\n"
+        xref_at = len(out)
+        out += ("xref\n0 %d\n" % (len(allobjs) + 1)).encode("latin-1")
+        out += b"0000000000 65535 f \n"
+        for off in offsets[1:]:
+            out += ("%010d 00000 n \n" % off).encode("latin-1")
+        out += ("trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n"
+                % (len(allobjs) + 1, xref_at)).encode("latin-1")
+        return bytes(out)
+
+
+def report_pdf(rep: dict) -> bytes:
+    """The same content as the HTML report, as a self-contained PDF."""
+    w = _PdfWriter()
+    ses = rep.get("session") or {}
+    w.write("Netron Security Assessment Report", 16, bold=True, gap=22)
+    w.write("Session: %s  (%s)" % (ses.get("name", ""), ses.get("id", "")), 10, gap=13)
+    w.write("Generated: %s   Netron %s   Host: %s"
+            % (rep.get("generated", ""), rep.get("version", ""),
+               rep.get("host_name", "")), 9, gap=13)
+    sc = rep.get("scope") or {}
+    w.write("Authorized scope: %s  (source: %s)"
+            % (", ".join(sc.get("allow") or []), sc.get("source", "")), 9, gap=13)
+    if sc.get("refused_total"):
+        w.write("Scope refusals: %d target(s) refused before scanning"
+                % sc.get("refused_total"), 9, gap=13)
+    w.hline(w.y + 4)
+    w.y -= 6
+    s = rep.get("summary") or {}
+    w.write("Summary", 12, bold=True, gap=16)
+    w.write("Findings: %d   Open/running: %d   Hosts assessed: %d"
+            % (s.get("findings", 0), s.get("remediation_open", 0), s.get("hosts", 0)), 9)
+    w.write("CVSS v3.1: max %.1f   average %.1f"
+            % (s.get("cvss_max", 0), s.get("cvss_avg", 0)), 9)
+    by_sev = s.get("by_severity") or {}
+    w.write("Severity: " + "  ".join("%s %d" % (k, by_sev.get(k, 0))
+                                     for k in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")), 9)
+    by_state = s.get("by_state") or {}
+    w.write("Remediation: " + "  ".join("%s %d" % (k, by_state.get(k, 0))
+                                        for k in REM_STATES), 9, gap=16)
+    w.write("Findings", 12, bold=True, gap=15)
+    w.row([("SEV", 46), ("CVSS", 34), ("HOST", 92), ("PORT/SERVICE", 118),
+           ("STATE", 70), ("OWNER", 60)], bold=True, gap=12)
+    w.hline(w.y + 4, width=0.3)
+    for f in rep.get("findings") or []:
+        w.row([(f.get("severity", ""), 46),
+               ("%.1f" % float(f.get("cvss") or 0), 34),
+               (f.get("ip", ""), 92),
+               ((":%s %s" % (f.get("port", ""), f.get("service", "")))[:18], 118),
+               (f.get("state", "open"), 70),
+               (f.get("owner") or "-", 60)], gap=11)
+        w.y -= 1
+    w.y -= 8
+    w.write("Finding detail", 12, bold=True, gap=15)
+    for f in rep.get("findings") or []:
+        if w.y < w.MARGIN + 90:
+            w.new_page()
+        w.write("- %s  %s:%s %s" % (f.get("severity", ""), f.get("ip", ""),
+                                    f.get("port", ""), f.get("service", "")), 9, bold=True)
+        w.write("CVSS %.1f  %s" % (float(f.get("cvss") or 0), f.get("cvss_vector", "")),
+                8, indent=10)
+        w.write("Why: " + str(f.get("cvss_rationale", "")), 8, indent=10)
+        w.write(str(f.get("description", "")), 8, indent=10)
+        w.write("Observed: first %s, last %s%s"
+                % (f.get("first_seen", ""), f.get("last_seen", ""),
+                   "" if f.get("present", True) else "  (not seen in the latest sweep)"), 8, indent=10)
+        rem = "Remediation: %s" % (f.get("state") or "open")
+        if f.get("owner"):
+            rem += "  owner: %s" % f["owner"]
+        if f.get("note"):
+            rem += "  note: %s" % f["note"]
+        w.write(rem, 8, indent=10, gap=14)
+    w.new_page()
+    w.write("Hosts assessed", 12, bold=True, gap=15)
+    w.row([("IP", 92), ("HOSTNAME", 118), ("TYPE", 92), ("OS", 118),
+           ("CRIT", 46), ("PORTS", 40)], bold=True, gap=12)
+    w.hline(w.y + 4, width=0.3)
+    for h in rep.get("hosts") or []:
+        w.row([(h.get("ip", ""), 92), (h.get("hostname") or "-", 118),
+               (h.get("device_type") or "-", 92), (h.get("os") or "-", 118),
+               (h.get("criticality") or "-", 46), (str(h.get("ports", 0)), 40)])
+    w.y -= 10
+    det = rep.get("detection") or {}
+    w.write("Detection coverage", 12, bold=True, gap=15)
+    w.write("%d of %d rules active in this run; %d inactive because the telemetry "
+            "they need is not readable from this host:"
+            % (det.get("rules_active", 0), det.get("rules_total", 0),
+               len(det.get("inactive") or [])), 9)
+    for r in det.get("inactive") or []:
+        w.write("- %s: %s" % (r.get("title", ""), r.get("reason", "")), 8, indent=8)
+    w.y -= 6
+    w.write("Method and limitations", 12, bold=True, gap=15)
+    for para in (
+        "Findings come from port and service detection. Netron does not run "
+        "exploits, so a finding is an exposure: the service answered on the network.",
+        "CVSS v3.1 base scores are computed from the metric vector printed with each "
+        "finding. The vectors are Netron's exposure judgement, not scores copied from "
+        "a CVE; there is no CVE matching in this report.",
+        "Rules that need Domain Controller audit logs or host-level policy (for "
+        "example account-level Kerberoasting, LDAP signing policy) are reported as "
+        "inactive with the reason instead of being faked.",
+        "Scan targets are restricted to the authorized scope listed above; refused "
+        "targets are counted, never contacted.",
+    ):
+        w.write(para, 8, indent=6, gap=12)
+    return w.build()
+
+
+def _html_escape(s) -> str:
+    return (str(s if s is not None else "").replace("&", "&amp;")
+            .replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def report_html(rep: dict) -> str:
+    """Standalone, printable HTML report (no external assets)."""
+    e = _html_escape
+    ses = rep.get("session") or {}
+    sc = rep.get("scope") or {}
+    s = rep.get("summary") or {}
+    by_sev = s.get("by_severity") or {}
+    by_state = s.get("by_state") or {}
+    rows = "".join(
+        "<tr><td><span class='sev %s'>%s</span></td><td class='n'>%.1f</td>"
+        "<td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
+            e(f.get("severity", "")).lower(), e(f.get("severity", "")),
+            float(f.get("cvss") or 0), e(f.get("ip", "")),
+            e(":%s %s" % (f.get("port", ""), f.get("service", ""))),
+            e(f.get("state", "open")), e(f.get("owner") or "—"),
+            "seen" if f.get("present", True) else "not in latest sweep")
+        for f in rep.get("findings") or [])
+    detail = "".join(
+        "<div class='find'><h3>%s <span class='sev %s'>%s</span> %s:%s %s</h3>"
+        "<p class='cvss'>CVSS v3.1 <b>%.1f</b> <code>%s</code></p>"
+        "<p class='why'>%s</p><p>%s</p>"
+        "<p class='meta'>First seen %s · last seen %s%s</p>"
+        "<p class='meta'>Remediation: <b>%s</b>%s%s</p></div>" % (
+            e(f.get("service", "")), e(f.get("severity", "")).lower(), e(f.get("severity", "")),
+            e(f.get("ip", "")), e(f.get("port", "")), e(f.get("hostname", "")),
+            float(f.get("cvss") or 0), e(f.get("cvss_vector", "")),
+            e(f.get("cvss_rationale", "")), e(f.get("description", "")),
+            e(f.get("first_seen", "")), e(f.get("last_seen", "")),
+            "" if f.get("present", True) else " (not seen in the latest sweep)",
+            e(f.get("state", "open")),
+            (" · owner " + e(f["owner"])) if f.get("owner") else "",
+            (" · " + e(f["note"])) if f.get("note") else "")
+        for f in rep.get("findings") or [])
+    hosts = "".join(
+        "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s%s</td><td>%d</td></tr>" % (
+            e(h.get("ip", "")), e(h.get("hostname") or "—"),
+            e(h.get("device_type") or "—"), e(h.get("os") or "—"),
+            e(h.get("criticality") or "—"),
+            (" · " + e(", ".join(h["tags"]))) if h.get("tags") else "",
+            int(h.get("ports") or 0))
+        for h in rep.get("hosts") or [])
+    det = rep.get("detection") or {}
+    inactive = "".join("<li><b>%s</b> — %s</li>" % (e(r.get("title")), e(r.get("reason")))
+                       for r in det.get("inactive") or [])
+    attack = "".join("<tr><td>%s</td><td>%s</td><td>%d/%d</td><td>%d</td></tr>" % (
+        e(t.get("id")), e(t.get("name")), t.get("active", 0),
+        len(t.get("rules") or []), t.get("hits", 0))
+        for t in rep.get("attack") or [])
+    return """<!DOCTYPE html><html><head><meta charset="utf-8">
+<title>Netron report — %(name)s</title>
+<style>
+:root{color-scheme:light dark}
+body{font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
+ margin:0;padding:32px;max-width:1000px;line-height:1.5;color:#16202e;background:#fff}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:15px;margin:26px 0 8px;
+ border-bottom:1px solid #d7dee8;padding-bottom:4px}h3{font-size:13px;margin:0 0 6px}
+.sub{color:#5b6b7f;font-size:12px;margin-bottom:18px}
+table{width:100%%;border-collapse:collapse;font-size:12px}
+th,td{text-align:left;padding:5px 7px;border-bottom:1px solid #e6ebf2}
+th{font-size:10px;text-transform:uppercase;letter-spacing:.06em;color:#5b6b7f}
+td.n{font-variant-numeric:tabular-nums}
+.sev{padding:1px 6px;border-radius:3px;font-size:10px;font-weight:700;color:#fff}
+.sev.critical{background:#c01334}.sev.high{background:#d35400}
+.sev.medium{background:#b8860b}.sev.low{background:#1f7a3d}.sev.info{background:#5b6b7f}
+.find{border:1px solid #e6ebf2;border-left:3px solid #c01334;border-radius:5px;
+ padding:10px 12px;margin:10px 0}
+.find .cvss{font-size:12px;margin:2px 0}.find .why{color:#41536a;font-size:12px;font-style:italic}
+.find .meta{color:#5b6b7f;font-size:11px;margin:2px 0}
+code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px}
+.box{background:#f5f8fc;border:1px solid #dde5ef;border-radius:6px;padding:10px 12px;font-size:12px}
+ul{margin:6px 0 0 18px;padding:0;font-size:12px}
+@media print{body{padding:0}.find{break-inside:avoid}}
+</style></head><body>
+<h1>Netron Security Assessment Report</h1>
+<div class="sub">%(name)s (%(id)s) · generated %(gen)s · Netron %(ver)s on %(host)s</div>
+<h2>Scope and authorization</h2>
+<div class="box">Authorized targets: <b>%(scope)s</b> (source: %(src)s).
+Scanning is restricted to this list; %(refused)d refused target(s) were never contacted.</div>
+<h2>Summary</h2>
+<div class="box">%(nf)d finding(s) across %(nh)d host(s) · %(open)d open ·
+CVSS v3.1 max %(cmax).1f, average %(cavg).1f<br>
+Severity: %(sevline)s<br>Remediation: %(stateline)s</div>
+<h2>Findings</h2>
+<table><thead><tr><th>Severity</th><th>CVSS</th><th>Host</th><th>Port / service</th>
+<th>State</th><th>Owner</th><th>Observed</th></tr></thead><tbody>%(rows)s</tbody></table>
+<h2>Finding detail</h2>%(detail)s
+<h2>Hosts assessed</h2>
+<table><thead><tr><th>IP</th><th>Hostname</th><th>Type</th><th>OS</th>
+<th>Criticality</th><th>Open ports</th></tr></thead><tbody>%(hosts)s</tbody></table>
+<h2>Detection coverage</h2>
+<div class="box">%(act)d of %(tot)d rules active. Inactive rules need telemetry this host
+cannot read:<ul>%(inactive)s</ul></div>
+<h2>ATT&amp;CK coverage</h2>
+<table><thead><tr><th>Technique</th><th>Name</th><th>Active/total</th><th>Hits</th></tr></thead>
+<tbody>%(attack)s</tbody></table>
+<h2>Method and limitations</h2>
+<div class="box">
+<p>Findings come from port and service detection. Netron does not run exploits, so a
+finding is an exposure: the service answered on the network.</p>
+<p>CVSS v3.1 base scores are computed from the metric vector printed with each finding.
+Those vectors are Netron's exposure judgement, not scores copied from a CVE — this report
+does no CVE matching.</p>
+<p>Rules that require Domain Controller audit logs or host policy are listed as inactive
+with the reason rather than being faked.</p>
+</div>
+</body></html>""" % {
+        "name": e(ses.get("name", "")), "id": e(ses.get("id", "")),
+        "gen": e(rep.get("generated", "")), "ver": e(rep.get("version", "")),
+        "host": e(rep.get("host_name", "")),
+        "scope": e(", ".join(sc.get("allow") or [])), "src": e(sc.get("source", "")),
+        "refused": int(sc.get("refused_total") or 0),
+        "nf": int(s.get("findings") or 0), "nh": int(s.get("hosts") or 0),
+        "open": int(s.get("remediation_open") or 0),
+        "cmax": float(s.get("cvss_max") or 0), "cavg": float(s.get("cvss_avg") or 0),
+        "sevline": e(" · ".join("%s %d" % (k, by_sev.get(k, 0))
+                                for k in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"))),
+        "stateline": e(" · ".join("%s %d" % (k, by_state.get(k, 0)) for k in REM_STATES)),
+        "rows": rows, "detail": detail or "<p>No findings in this session.</p>",
+        "hosts": hosts, "act": int(det.get("rules_active") or 0),
+        "tot": int(det.get("rules_total") or 0),
+        "inactive": inactive or "<li>none</li>",
+        "attack": attack or "<tr><td colspan='4'>no rules</td></tr>",
+    }
+
+
+# ── Historical trends per host (persisted ring buffer) ──────────────────────
+TRENDS_PATH = os.environ.get("NETRON_TRENDS",
+                             os.path.join(_STATE_DIR, "netron-trends.json"))
+TREND_POINTS = 288          # 24 h at one sample per 5 min of wall clock
+TREND_INTERVAL = 60.0       # sample cadence
+_trend_lock = threading.Lock()
+_trend: Dict[str, deque] = {}
+_trend_last_save = 0.0
+_trend_loaded = False
+
+
+def trend_load() -> None:
+    global _trend_loaded
+    with _trend_lock:
+        if _trend_loaded:
+            return
+        _trend_loaded = True
+        try:
+            with open(TRENDS_PATH, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            for ip, rows in (data.get("hosts") or {}).items():
+                if isinstance(rows, list):
+                    dq: deque = deque(maxlen=TREND_POINTS)
+                    for r in rows[-TREND_POINTS:]:
+                        if isinstance(r, dict):
+                            dq.append(r)
+                    _trend[str(ip)] = dq
+        except (OSError, ValueError):
+            pass
+
+
+def _trend_save() -> None:
+    global _trend_last_save
+    with _trend_lock:
+        now = time.time()
+        if now - _trend_last_save < 300:
+            return
+        _trend_last_save = now
+        snapshot = {ip: list(dq) for ip, dq in _trend.items()}
+    try:
+        os.makedirs(os.path.dirname(TRENDS_PATH), exist_ok=True)
+        tmp = TRENDS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "hosts": snapshot}, fh)
+        os.replace(tmp, TRENDS_PATH)
+    except OSError as e:
+        log.warning("[Netron] trend save failed: %s", e)
+
+
+def trend_sample() -> None:
+    """One sample per host: bytes moved since the previous sample, open ports,
+    finding count and status.  Deltas come from the device counters, which only
+    ever grow; a counter reset is clamped to 0 rather than reported as traffic."""
+    now = time.time()
+    with _lock:
+        rows = [(ip, int(d.get("bytes_in") or 0), int(d.get("bytes_out") or 0),
+                 len([1 for i in (d.get("open_ports") or {}).values()
+                      if isinstance(i, dict) and i.get("state") == "open"]),
+                 int(d.get("vuln_count") or 0), d.get("status") or "")
+                for ip, d in devices.items()]
+    trend_load()
+    with _trend_lock:
+        for ip, bi, bo, nports, nvuln, status in rows:
+            dq = _trend.get(ip)
+            if dq is None:
+                dq = _trend[ip] = deque(maxlen=TREND_POINTS)
+            prev = dq[-1] if dq else None
+            dq.append({"ts": _ts(), "t": int(now),
+                       "in": max(0, bi - prev["bi"]) if prev else 0,
+                       "out": max(0, bo - prev["bo"]) if prev else 0,
+                       "bi": bi, "bo": bo, "ports": nports, "vulns": nvuln,
+                       "status": status})
+    _trend_save()
+
+
+def trend_loop() -> None:
+    # Take the first sample soon after start so the chart is not blank for the
+    # first minute; the device table is populated by the initial scan.
+    time.sleep(5)
+    while True:
+        try:
+            trend_sample()
+        except Exception:
+            log.warning("[Netron] trend sample failed", exc_info=True)
+        time.sleep(TREND_INTERVAL)
+
+
+def trend_series(ip: str, limit: int = TREND_POINTS) -> dict:
+    trend_load()
+    with _trend_lock:
+        rows = list(_trend.get(ip, []))[-limit:]
+    return {"ip": ip, "points": rows, "count": len(rows),
+            "interval": int(TREND_INTERVAL),
+            "note": "one sample per %d s; in/out are bytes moved since the previous sample"
+                    % int(TREND_INTERVAL)}
+
+
+# ── ATT&CK coverage (built from the rule catalog that actually runs) ────────
+def _attack_split(attack: str) -> Tuple[str, str]:
+    m = re.match(r"^(T\d{4}(?:\.\d{3})?)\s*(.*)$", attack or "")
+    if m:
+        return m.group(1), m.group(2)
+    return "", attack or ""
+
+
+def attack_coverage() -> dict:
+    st = DETECT.status()
+    techs: Dict[str, dict] = {}
+    for r in st["rules"]:
+        tid, tname = _attack_split(r.get("attack", ""))
+        key = tid or "UNMAPPED"
+        t = techs.setdefault(key, {"id": tid or "—", "name": tname or "unmapped",
+                                   "family": r.get("family", ""), "rules": [],
+                                   "active": 0, "hits": 0})
+        t["rules"].append({"title": r["title"], "active": bool(r["active"]),
+                           "reason": r.get("reason", ""), "severity": r.get("severity"),
+                           "hits": r.get("hits", 0)})
+        if r["active"]:
+            t["active"] += 1
+        t["hits"] += int(r.get("hits") or 0)
+    rows = sorted(techs.values(), key=lambda t: t["id"])
+    return {"techniques": rows,
+            "rules_total": len(st["rules"]),
+            "rules_active": sum(1 for r in st["rules"] if r["active"]),
+            "capture": st["capture"], "generated": _ts()}
+
+
+# ── DHCP fingerprint library (vendor class + option-55 shape) ───────────────
+DHCP_LIB_PATH = os.environ.get("NETRON_DHCP_LIBRARY",
+                               os.path.join(_STATE_DIR, "netron-dhcp-library.json"))
+# Vendor class identifiers (option 60) are sent verbatim by the client, so an
+# exact prefix is strong evidence.  Weight = confidence contribution.
+DHCP_VENDOR_CLASS = (
+    ("MSFT 5.0", "Windows (DHCP client)", 0.95),
+    ("MSFT 98", "Windows 9x/ME", 0.90),
+    ("dhcpcd", "Linux/Unix (dhcpcd)", 0.85),
+    ("udhcp", "Embedded Linux (busybox udhcpc)", 0.80),
+    ("android-dhcp", "Android", 0.90),
+    ("dhcpcd-", "Android (dhcpcd build)", 0.85),
+    ("iPhone", "iOS", 0.90),
+    ("iPad", "iPadOS", 0.90),
+    ("AppleTV", "tvOS / Apple TV", 0.85),
+    ("Mac OS X", "macOS", 0.90),
+    ("Cisco", "Cisco IOS / switch", 0.80),
+    ("Huawei", "Huawei / HiSilicon", 0.75),
+    ("RouterOS", "MikroTik RouterOS", 0.90),
+    ("Aruba", "ArubaOS", 0.80),
+    ("HP", "HP device", 0.60),
+    ("EPSON", "Epson printer", 0.85),
+    ("Brother", "Brother printer", 0.85),
+)
+# Option-55 (parameter request list) hints.  Each requested option is a real
+# capability the client asked for; the hints below are the vendor-specific ones.
+DHCP_PRL_HINTS = (
+    (249, "Microsoft classless static route option requested (Windows)"),
+    (252, "Microsoft WPAD option requested (Windows)"),
+    (43,  "vendor-specific information requested"),
+    (121, "classless static routes requested (RFC 3442 client)"),
+    (95,  "Apple LDAP option requested"),
+    (112, "Apple NetInfo option requested"),
+    (114, "captive-portal URL requested (captive portal client)"),
+    (108, "IPv6-only preferred option requested (RFC 8925)"),
+)
+_dhcp_lib_lock = threading.Lock()
+_dhcp_learned: Dict[str, dict] = {}
+_dhcp_seen: Dict[str, dict] = {}
+_dhcp_lib_loaded = False
+
+
+def dhcp_lib_load() -> None:
+    global _dhcp_lib_loaded
+    with _dhcp_lib_lock:
+        if _dhcp_lib_loaded:
+            return
+        _dhcp_lib_loaded = True
+        try:
+            with open(DHCP_LIB_PATH, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            for sig, ent in (data.get("learned") or {}).items():
+                if isinstance(ent, dict):
+                    _dhcp_learned[str(sig)] = ent
+        except (OSError, ValueError):
+            pass
+
+
+def dhcp_lib_save() -> None:
+    with _dhcp_lib_lock:
+        snapshot = dict(_dhcp_learned)
+    try:
+        os.makedirs(os.path.dirname(DHCP_LIB_PATH), exist_ok=True)
+        tmp = DHCP_LIB_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "learned": snapshot}, fh, indent=1, sort_keys=True)
+        os.replace(tmp, DHCP_LIB_PATH)
+    except OSError as e:
+        log.warning("[Netron] DHCP library save failed: %s", e)
+
+
+def dhcp_classify(opts: str, vendor_class: str = "") -> dict:
+    """Classify a DHCP client from its option-55 list and option-60 string.
+
+    Returns the label, a confidence, and the evidence that produced it.  An
+    unrecognised signature returns an empty label - it is recorded for an
+    operator to name, never guessed.
+    """
+    dhcp_lib_load()
+    opts = (opts or "").strip()
+    vc = (vendor_class or "").strip()
+    prl = [p for p in opts.split(",") if p.strip().isdigit()]
+    prl_ints = [int(p) for p in prl]
+    with _dhcp_lib_lock:
+        if opts and opts in _dhcp_learned:
+            ent = _dhcp_learned[opts]
+            return {"label": ent.get("label", ""), "confidence": 1.0,
+                    "source": "operator-labelled signature", "prl": opts,
+                    "vendor_class": vc,
+                    "evidence": ["exact option-55 signature labelled in the DHCP library"]}
+    vc_hit = None
+    for prefix, label, conf in DHCP_VENDOR_CLASS:
+        if vc and vc.lower().startswith(prefix.lower()):
+            vc_hit = (prefix, label, conf)
+            break
+    hints = [text for num, text in DHCP_PRL_HINTS if num in prl_ints]
+    if vc_hit:
+        return {"label": vc_hit[1], "confidence": vc_hit[2],
+                "source": "vendor class (option 60)", "prl": opts,
+                "vendor_class": vc,
+                "evidence": ["option 60 starts with %r" % vc_hit[0]] + hints}
+    if hints:
+        apple = any(x in " ".join(hints) for x in ("Apple", "Apple NetInfo"))
+        win = any(x in " ".join(hints) for x in ("Microsoft",))
+        if apple:
+            return {"label": "Apple device (PRL hints)", "confidence": 0.55,
+                    "source": "option-55 hints", "prl": opts, "vendor_class": vc,
+                    "evidence": hints}
+        if win:
+            return {"label": "Windows (PRL hints)", "confidence": 0.6,
+                    "source": "option-55 hints", "prl": opts, "vendor_class": vc,
+                    "evidence": hints}
+        return {"label": "", "confidence": 0.0, "source": "option-55 hints",
+                "prl": opts, "vendor_class": vc, "evidence": hints}
+    return {"label": "", "confidence": 0.0, "source": "unrecognised", "prl": opts,
+            "vendor_class": vc, "evidence": []}
+
+
+def dhcp_observe(mac: str, opts: str, vendor_class: str = "") -> dict:
+    """Classify a fingerprint, keep counts for unrecognised signatures so the
+    operator can label them, and return the classification."""
+    res = dhcp_classify(opts, vendor_class)
+    if not mac or not (opts or vendor_class):
+        return res
+    with _dhcp_lib_lock:
+        sig = opts or ("vc:" + vendor_class)
+        if res["label"]:
+            ent = _dhcp_seen.setdefault(sig, {"count": 0, "machines": [], "label": res["label"]})
+            ent["count"] += 1
+            if mac not in ent["machines"]:
+                ent["machines"].append(mac)
+                del ent["machines"][:-20]
+        else:
+            ent = _dhcp_seen.setdefault(sig, {"count": 0, "machines": [], "label": ""})
+            ent["count"] += 1
+            if mac not in ent["machines"]:
+                ent["machines"].append(mac)
+                del ent["machines"][:-20]
+    return res
+
+
+def dhcp_library_snapshot() -> dict:
+    dhcp_lib_load()
+    with _dhcp_lib_lock:
+        learned = [{"signature": k, **v} for k, v in _dhcp_learned.items()]
+        seen = [{"signature": k, **v} for k, v in _dhcp_seen.items()]
+    seen.sort(key=lambda x: -int(x.get("count") or 0))
+    unlabelled = [s for s in seen if not s.get("label")]
+    return {"vendor_class_rules": [{"prefix": p, "label": l, "confidence": c}
+                                   for p, l, c in DHCP_VENDOR_CLASS],
+            "prl_hints": [{"option": n, "meaning": t} for n, t in DHCP_PRL_HINTS],
+            "learned": learned, "seen": seen[:60],
+            "unlabelled": len(unlabelled),
+            "note": "labels come from option 60 (verbatim client string) or "
+                    "operator-labelled option-55 signatures; unrecognised "
+                    "signatures are listed with a count and left unlabelled"}
+
+
+def dhcp_library_label(signature: str, label: str) -> dict:
+    signature = (signature or "").strip()
+    label = (label or "").strip()[:80]
+    if not signature:
+        return {"error": "signature required"}
+    with _dhcp_lib_lock:
+        if label:
+            _dhcp_learned[signature] = {"label": label, "added": _ts()}
+        else:
+            _dhcp_learned.pop(signature, None)
+    dhcp_lib_save()
+    return {"ok": True, "signature": signature, "label": label}
+
+
+# ── Passive fingerprint confidence (evidence weighted, not a guess) ─────────
+_OS_FAMILY = (
+    ("windows", "Windows"), ("ios", "Apple"), ("ipados", "Apple"),
+    ("macos", "Apple"), ("mac os", "Apple"), ("apple", "Apple"),
+    ("android", "Android"), ("linux", "Linux"), ("unix", "Linux"),
+    ("router", "Network device"), ("network device", "Network device"),
+    ("embedded", "Embedded"), ("freebsd", "BSD"),
+)
+
+
+def os_family(os_name: str) -> str:
+    low = (os_name or "").lower()
+    for needle, fam in _OS_FAMILY:
+        if needle in low:
+            return fam
+    return ""
+
+
+def fingerprint_confidence(os_name: str, evidence: List[Tuple[str, float, str]]) -> dict:
+    """Confidence for an OS verdict from independent evidence items.
+
+    evidence: (family, weight, what-was-observed).  The score is the share of
+    the total weight that agrees with the verdict: 100 means every signal
+    agrees, 50 means half the weight contradicts it.  With no evidence the
+    score is 0 rather than a made-up number.
+    """
+    fam = os_family(os_name)
+    total = sum(max(0.0, w) for _f, w, _s in evidence)
+    if not fam or total <= 0:
+        return {"confidence": 0, "family": fam, "agree": [],
+                "contradict": [s for _f, _w, s in evidence],
+                "basis": "no OS evidence"}
+    agree = [s for f, w, s in evidence if f == fam and w > 0]
+    contra = [s for f, w, s in evidence if f != fam and w > 0]
+    weight = sum(w for f, w, _s in evidence if f == fam and w > 0)
+    return {"confidence": int(round(100.0 * weight / total)),
+            "family": fam, "agree": agree, "contradict": contra,
+            "basis": "%d of %d weighted signals agree" % (len(agree), len(evidence))}
+
+
+# ── Asset criticality tagging workflow (inventory, with audit trail) ────────
+ASSET_CRIT = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
+
+
+def asset_get(mac: str) -> dict:
+    inv = inventory_get(mac)
+    return {"mac": (mac or "").upper(), "criticality": inv.get("criticality", ""),
+            "owner": inv.get("owner", ""), "tags": inv.get("tags", []),
+            "justification": inv.get("justification", ""),
+            "reviewed_by": inv.get("reviewed_by", ""),
+            "reviewed_on": inv.get("reviewed_on", ""),
+            "history": inv.get("history", [])[-20:],
+            "known": bool(inv)}
+
+
+def asset_tag(mac: str, criticality: str = "", owner: str = "", tags=None,
+              justification: str = "", actor: str = "dashboard") -> dict:
+    """Tag one asset: criticality, owner, free-form tags and the justification.
+
+    The justification is stored with the change, because a criticality tag
+    without a reason is exactly what an audit fails on."""
+    mac = (mac or "").upper()
+    if len(mac) < 11 or mac == "N/A":
+        return {"error": "a real MAC address is required"}
+    crit = (criticality or "").strip().upper()
+    if crit and crit not in ASSET_CRIT:
+        return {"error": "criticality must be one of " + ", ".join(ASSET_CRIT)}
+    if isinstance(tags, str):
+        tags = [t.strip() for t in re.split(r"[,\s]+", tags) if t.strip()]
+    tags = [str(t)[:24] for t in (tags or [])][:12]
+    inventory_load()
+    with _inv_lock:
+        ent = _inv.setdefault(mac, {"first_seen": _ts(), "randomized": _is_random_mac(mac)})
+        before = {"criticality": ent.get("criticality", ""), "owner": ent.get("owner", ""),
+                  "tags": list(ent.get("tags") or []),
+                  "justification": ent.get("justification", "")}
+        if crit:
+            ent["criticality"] = crit
+        if owner.strip():
+            ent["owner"] = owner.strip()[:80]
+        if tags:
+            ent["tags"] = tags
+        if justification.strip():
+            ent["justification"] = justification.strip()[:400]
+        ent["reviewed_by"] = actor[:40]
+        ent["reviewed_on"] = _ts()
+        after = {"criticality": ent.get("criticality", ""), "owner": ent.get("owner", ""),
+                 "tags": list(ent.get("tags") or []),
+                 "justification": ent.get("justification", "")}
+        hist = ent.setdefault("history", [])
+        hist.append({"ts": _ts(), "actor": actor[:40], "from": before, "to": after})
+        del hist[:-40]
+    inventory_save(force=True)
+    return {"ok": True, "asset": asset_get(mac)}
+
+@app.route("/api/scope")
+def api_scope():
+    """The authorized target list the scanner is restricted to, plus every
+    target that was refused because it fell outside it."""
+    return jsonify(scope_snapshot())
+
+
+@app.route("/api/sessions")
+def api_sessions():
+    return jsonify(sessions_snapshot())
+
+
+@app.route("/api/sessions/new", methods=["POST"])
+@require_auth
+def api_session_new():
+    body = request.get_json(silent=True) or {}
+    name = str(body.get("name") or "").strip()[:80]
+    closed = session_close(name="")
+    new = _ses_current(name)
+    if name:
+        # session_close already opened the successor under its default name, so
+        # the requested one has to be applied to it explicitly.
+        with _ses_lock:
+            new["name"] = name
+            new["updated"] = _ts()
+        _ses_save(force=True)
+    return jsonify({"ok": True, "closed": closed.get("closed"), "session": {
+        "id": new["id"], "name": new["name"], "created": new["created"],
+        "scope": new.get("scope") or []}})
+
+
+@app.route("/api/sessions/<sid>/close", methods=["POST"])
+@require_auth
+def api_session_close(sid):
+    out = session_close(sid)
+    if out.get("error"):
+        return jsonify(out), 404
+    return jsonify(out)
+
+
+@app.route("/api/session/<sid>")
+def api_session(sid):
+    rep = session_report(sid)
+    if not rep:
+        return jsonify({"error": "session not found"}), 404
+    return jsonify(rep)
+
+
+@app.route("/api/remediation", methods=["POST"])
+@require_auth
+def api_remediation():
+    """Update one finding's remediation state, owner or note."""
+    body = request.get_json(silent=True) or {}
+    sid = str(body.get("session") or "")
+    key = str(body.get("key") or "")
+    if not sid or not key:
+        return jsonify({"error": "session and key are required"}), 400
+    out = session_remediation(sid, key, body.get("state", ""),
+                              body.get("note", ""), body.get("owner", ""))
+    if out.get("error"):
+        return jsonify(out), 400
+    return jsonify(out)
+
+
+@app.route("/api/report/<sid>.<fmt>")
+def api_report(sid, fmt):
+    """Download the session report as HTML (printable) or PDF."""
+    rep = session_report(sid)
+    if not rep:
+        return jsonify({"error": "session not found"}), 404
+    base = "netron-report-%s" % re.sub(r"[^A-Za-z0-9_.-]", "_", sid)
+    if fmt == "pdf":
+        pdf = report_pdf(rep)
+        return Response(pdf, mimetype="application/pdf", headers={
+            "Content-Disposition": 'attachment; filename="%s.pdf"' % base,
+            "Content-Length": str(len(pdf))})
+    if fmt == "html":
+        html = report_html(rep)
+        return Response(html, mimetype="text/html", headers={
+            "Content-Disposition": 'inline; filename="%s.html"' % base})
+    return jsonify({"error": "format must be html or pdf"}), 400
+
+
+@app.route("/api/trends/<ip>")
+def api_trends(ip):
+    """Historical per-host series: bytes in/out per sample, open ports and
+    finding count, sampled once a minute (persisted across restarts)."""
+    if not re.match(r"^[0-9a-fA-F:.]+$", ip or ""):
+        return jsonify({"error": "invalid address"}), 400
+    return jsonify(trend_series(ip))
+
+
+def _incident_groups() -> List[dict]:
+    with _lock:
+        rows = [dict(a) for a in alerts]
+    groups: Dict[str, dict] = {}
+    for a in rows:
+        iid = a.get("incident") or ""
+        if not iid:
+            continue
+        sev = str(a.get("severity") or "LOW").upper()
+        g = groups.get(iid)
+        if g is None:
+            g = groups[iid] = {"id": iid, "alerts": 0, "severity": "LOW",
+                               "hosts": [], "first": a.get("ts") or "",
+                               "last": a.get("last_ts") or a.get("ts") or "",
+                               "titles": []}
+        g["alerts"] += 1
+        if sev in SEV_ORDER and SEV_ORDER.index(sev) > SEV_ORDER.index(g["severity"]):
+            g["severity"] = sev
+        ip = a.get("ip") or ""
+        if ip and ip not in g["hosts"]:
+            g["hosts"].append(ip)
+        if a.get("title") and a["title"] not in g["titles"]:
+            g["titles"].append(a["title"])
+        first = a.get("ts") or ""
+        if first and (not g["first"] or first < g["first"]):
+            g["first"] = first
+    out = sorted(groups.values(), key=lambda g: g.get("last") or "", reverse=True)
+    return out
+
+
+@app.route("/api/incidents")
+def api_incidents():
+    """Correlated alert groups, newest activity first."""
+    rows = _incident_groups()
+    return jsonify({"incidents": rows, "count": len(rows)})
+
+
+@app.route("/api/incidents/<iid>")
+def api_incident(iid):
+    """Chronological timeline of one incident: every correlated alert with the
+    technique and host that produced it."""
+    with _lock:
+        rows = [dict(a) for a in alerts if a.get("incident") == iid]
+    if not rows:
+        return jsonify({"error": "incident not found"}), 404
+    rows.sort(key=lambda a: (a.get("ts") or "", a.get("id") or ""))
+    return jsonify({"id": iid, "alerts": rows, "count": len(rows),
+                    "hosts": sorted({a.get("ip") for a in rows if a.get("ip")}),
+                    "families": sorted({a.get("family") for a in rows if a.get("family")})})
+
+
+@app.route("/api/attack")
+def api_attack():
+    """ATT&CK coverage derived from the rule catalog: which techniques have an
+    active rule, which have none (and why), and how often each fired."""
+    return jsonify(attack_coverage())
+
+
+@app.route("/api/dhcp")
+def api_dhcp():
+    return jsonify(dhcp_library_snapshot())
+
+
+@app.route("/api/dhcp/label", methods=["POST"])
+@require_auth
+def api_dhcp_label():
+    body = request.get_json(silent=True) or {}
+    out = dhcp_library_label(body.get("signature", ""), body.get("label", ""))
+    if out.get("error"):
+        return jsonify(out), 400
+    return jsonify(out)
+
+
+@app.route("/api/asset/<mac>")
+def api_asset(mac):
+    return jsonify(asset_get(mac))
+
+
+@app.route("/api/asset", methods=["POST"])
+@require_auth
+def api_asset_post():
+    """Tag an asset: criticality, owner, free-form tags and the justification
+    for the change (kept in an audit trail)."""
+    body = request.get_json(silent=True) or {}
+    out = asset_tag(str(body.get("mac") or ""), body.get("criticality", ""),
+                    body.get("owner", ""), body.get("tags") or [],
+                    body.get("justification", ""),
+                    str(body.get("actor") or "dashboard"))
+    if out.get("error"):
+        return jsonify(out), 400
+    mac = str(body.get("mac") or "").upper()
+    with _lock:
+        for ip, d in devices.items():
+            if (d.get("mac") or "").upper() == mac:
+                d["criticality"] = out["asset"].get("criticality", "")
+                d["owner"] = out["asset"].get("owner", "")
+                d["tags"] = out["asset"].get("tags", [])
+                socketio.emit("device_update", d)
+                break
+    return jsonify(out)
+
 
 @app.route("/api/devices")
 def api_devices():
@@ -5575,6 +7240,9 @@ def api_rescan(ip):
     with _lock:
         d = dict(devices[ip]) if ip in devices else None
     if not d: return jsonify({"error":"unknown IP"}),404
+    ok, why = scope_allows(ip)
+    if not ok:
+        return jsonify({"error": "refused: " + why, "scope": scope_snapshot()}), 403
     threading.Thread(
         target=monitor._deep_scan_guarded,
         args=(ip, d.get("mac","N/A"), d.get("vendor",""),
@@ -5788,6 +7456,9 @@ def api_vulns_all():
                              "service": v.get("service", ""),
                              "version": v.get("version", ""),
                              "severity": sev,
+                             "cvss": v.get("cvss"),
+                             "cvss_vector": v.get("cvss_vector", ""),
+                             "cvss_rationale": v.get("cvss_rationale", ""),
                              "description": v.get("description", "")})
     rows.sort(key=lambda r: (order.get(r["severity"], 9), r["ip"], r["port"]))
     return jsonify({"vulnerabilities": rows, "count": len(rows),
@@ -5870,6 +7541,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Netron – Network Dashboard</title>
+<script>/* set the saved theme before first paint so there is no flash */
+(function(){try{var t=localStorage.getItem("netron-theme");
+  document.documentElement.dataset.theme=(t==="light"?"light":"dark");}catch(e){}})();</script>
 <link rel="icon" type="image/png" href="/assets/netron.png">
 <link rel="apple-touch-icon" href="/assets/netron.png">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.2/socket.io.min.js"></script>
@@ -6088,6 +7762,36 @@ tr:hover td{background:var(--bg3);cursor:pointer}
 ::-webkit-scrollbar{width:4px;height:4px}
 ::-webkit-scrollbar-thumb{background:var(--border);border-radius:3px}
 ::-webkit-scrollbar-thumb:hover{background:var(--muted)}
+
+/* LIGHT THEME — same variables, so every component follows without a rewrite */
+html[data-theme="light"]{
+  --bg:#f2f5f9;--bg2:#ffffff;--bg3:#eaeff6;--border:#d3dbe6;
+  --accent:#00728f;--accent2:#5b34c6;
+  --green:#0a7f45;--yellow:#8a6200;--orange:#b44700;--red:#bc1030;
+  --text:#16222f;--muted:#5d6d80;
+  --crit:#bc1030;--high:#a8400a;--med:#7d5f00;--low:#0a713a;--info:#5d6d80;
+}
+html[data-theme="light"] .live-dot{box-shadow:0 0 6px var(--green)}
+html[data-theme="light"] .overlay{background:rgba(20,32,46,.45)}
+.theme-btn{display:flex;align-items:center;gap:5px;background:var(--bg3);border:1px solid var(--border);
+  color:var(--text);border-radius:6px;padding:3px 9px;font-size:11px;cursor:pointer}
+.theme-btn:hover{border-color:var(--accent);color:var(--accent)}
+
+/* REPORTING / REMEDIATION / ATT&CK */
+.cvss{display:inline-block;font-family:'JetBrains Mono',monospace;font-size:10px;font-weight:700;
+  padding:1px 6px;border-radius:4px;border:1px solid currentColor}
+.rem-sel{background:var(--bg3);border:1px solid var(--border);color:var(--text);
+  border-radius:5px;font-size:10px;padding:2px 4px;cursor:pointer}
+.rem-sel:hover{border-color:var(--accent)}
+.ses-row{display:flex;align-items:center;gap:10px;padding:9px 12px;border:1px solid var(--border);
+  border-radius:7px;background:var(--bg2);margin-bottom:6px;cursor:pointer}
+.ses-row.cur{border-color:var(--accent)}
+.ses-row:hover{background:var(--bg3)}
+.cov-row{display:flex;align-items:center;gap:9px;padding:5px 8px;border-bottom:1px solid rgba(26,37,53,.45);font-size:11px}
+.cov-bar{height:5px;border-radius:3px;background:var(--bg3);min-width:52px;overflow:hidden}
+.cov-bar>i{display:block;height:100%;background:var(--accent)}
+.tl-row{display:flex;gap:11px;padding:9px 0;border-bottom:1px solid rgba(26,37,53,.45)}
+.tl-dot{width:9px;height:9px;border-radius:50%;margin-top:5px;flex:0 0 auto}
 </style>
 </head>
 <body>
@@ -6099,6 +7803,7 @@ tr:hover td{background:var(--bg3);cursor:pointer}
     Netron
   </div>
   <div class="hdr-meta">
+    <button class="theme-btn" id="theme-btn" onclick="toggleTheme()" title="Switch dark/light theme">☀ Light</button>
     <span id="hdr-net" class="mono">—</span>
     <span id="hdr-gw"  class="mono"></span>
     <div class="live-dot"></div>
@@ -6128,6 +7833,11 @@ tr:hover td{background:var(--bg3);cursor:pointer}
   <div class="nav-item"        data-panel="ports"      onclick="nav(this,'ports')"><span class="nav-icon">🔌</span>Open Ports</div>
   <div class="nav-item"        data-panel="graphs"     onclick="nav(this,'graphs')"><span class="nav-icon">📈</span>Bandwidth</div>
   <div class="nav-item"        data-panel="activities" onclick="nav(this,'activities')"><span class="nav-icon">📊</span>Activities</div>
+
+  <div class="sb-title" style="margin-top:14px">Engagement</div>
+  <div class="nav-item"        data-panel="reports"    onclick="nav(this,'reports')"><span class="nav-icon">📄</span>Reports</div>
+  <div class="nav-item"        data-panel="incidents"  onclick="nav(this,'incidents')"><span class="nav-icon">🧩</span>Incidents</div>
+  <div class="nav-item"        data-panel="attack"     onclick="nav(this,'attack')"><span class="nav-icon">🎯</span>ATT&amp;CK</div>
 
   <div style="margin-top:16px">
     <div class="sb-title">System</div>
@@ -6437,6 +8147,46 @@ tr:hover td{background:var(--bg3);cursor:pointer}
   </div>
 </div>
 
+<!-- REPORTS & REMEDIATION -->
+<div class="panel" id="panel-reports">
+  <div class="sec-hdr">
+    <div class="sec-title">📄 Reports &amp; Remediation</div>
+    <div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap">
+      <input class="search" id="ses-name" placeholder="Engagement name…" style="width:190px">
+      <button class="btn" onclick="sessionNew()">＋ New session</button>
+      <button class="btn" onclick="sessionClose()">■ Close current</button>
+      <button class="btn btn-prim" onclick="reportDl('html')">⬇ HTML</button>
+      <button class="btn btn-prim" onclick="reportDl('pdf')">⬇ PDF</button>
+    </div>
+  </div>
+  <div id="ses-meta" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px"></div>
+  <div id="ses-list"></div>
+  <div style="margin-top:18px">
+    <div class="sec-hdr"><div class="sec-title" style="font-size:13px">Remediation tracker</div>
+      <span style="font-size:10px;color:var(--muted)" id="rem-note"></span></div>
+    <div id="rem-list"></div>
+  </div>
+  <div style="margin-top:18px">
+    <div class="sec-hdr"><div class="sec-title" style="font-size:13px">Scan scope (authorized targets)</div>
+      <span style="font-size:10px;color:var(--muted)" id="scope-note"></span></div>
+    <div id="scope-box"></div>
+  </div>
+</div>
+
+<!-- INCIDENTS -->
+<div class="panel" id="panel-incidents">
+  <div class="sec-hdr"><div class="sec-title">🧩 Incident Timeline</div>
+    <span style="font-size:10px;color:var(--muted)" id="inc-note"></span></div>
+  <div id="incidents-body"></div>
+</div>
+
+<!-- ATT&CK COVERAGE -->
+<div class="panel" id="panel-attack">
+  <div class="sec-hdr"><div class="sec-title">🎯 ATT&amp;CK Coverage</div>
+    <span style="font-size:10px;color:var(--muted)" id="attack-note"></span></div>
+  <div id="attack-body"></div>
+</div>
+
 <!-- VULNERABILITIES -->
 <div class="panel" id="panel-vulns">
   <div class="sec-hdr"><div class="sec-title">Detected Vulnerabilities</div>
@@ -6634,6 +8384,19 @@ tr:hover td{background:var(--bg3);cursor:pointer}
       </div>
     </div>
     <div class="modal-body" id="modal-body"></div>
+  </div>
+</div>
+
+<div class="overlay" id="tl-overlay" onclick="if(event.target===this)closeTimeline()">
+  <div class="modal">
+    <div class="modal-hdr">
+      <div>
+        <div class="modal-title" id="tl-title">Incident</div>
+        <div style="font-size:11px;color:var(--muted);margin-top:2px" id="tl-sub"></div>
+      </div>
+      <div class="close-btn" onclick="closeTimeline()">✕</div>
+    </div>
+    <div class="modal-body" id="tl-body"></div>
   </div>
 </div>
 
@@ -7977,7 +9740,8 @@ function alertHtml(a){
   const c=sev2col(a.severity);
   const chips=_enrichChips(a);
   const count=(a.count||1)>1?`<span class="meta-chip" style="color:var(--yellow);border-color:var(--yellow)">×${a.count}</span>`:"";
-  const inc=a.incident?`<span class="meta-chip">incident ${esc(a.incident)}${a.correlated?" · correlated":""}</span>`:"";
+  const inc=a.incident?`<span class="meta-chip" style="cursor:pointer" title="Open the incident timeline"
+    onclick="openTimeline('${esc(a.incident)}');event.stopPropagation()">incident ${esc(a.incident)}${a.correlated?" · correlated":""}</span>`:"";
   return `<div class="alert-card ${a.ack?'acked':''}" id="al-${esc(a.id)}">
     <div class="alert-bar" style="background:${c}"></div>
     <div style="flex:1;min-width:0">
@@ -8110,6 +9874,8 @@ function paintVulns(){
       <div style="flex:1;min-width:0">
         <div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap">
           <span class="badge-sev sev-${esc(v.severity)}">${esc(v.severity)}</span>
+          ${v.cvss!=null?`<span class="cvss" style="color:${cvssCol(v.cvss)}"
+            title="${esc(v.cvss_rationale||"")}">CVSS ${v.cvss}</span>`:""}
           <strong>${esc(v.service)}</strong>
           ${v.port?`<span class="mono" style="color:var(--accent2);font-size:11px">:${v.port}</span>`:""}
           ${v.hostname?`<span class="meta-chip">${esc(v.hostname)}</span>`:""}
@@ -8118,6 +9884,8 @@ function paintVulns(){
           <span class="ip" style="font-size:11px;margin-left:auto">${esc(v.ip)}</span>
         </div>
         <div class="alert-detail">${esc(v.description)}</div>
+        ${v.cvss_vector?`<div style="font-size:9px;color:var(--muted);margin-top:2px" class="mono">${esc(v.cvss_vector)}</div>`:""}
+        ${v.cvss_rationale?`<div style="font-size:9px;color:var(--muted);font-style:italic">${esc(v.cvss_rationale)}</div>`:""}
         ${v.version?`<div style="font-size:10px;color:var(--muted);margin-top:2px">ver: ${esc(v.version)}</div>`:""}
       </div>
     </div>`).join("")
@@ -8489,6 +10257,9 @@ function openModal(ip){
     </div>
     <div class="chart-card"><div class="chart-lbl">Bandwidth – last 60s</div>
       <canvas id="modal-bw" height="70"></canvas></div>
+    <div class="chart-card"><div class="chart-lbl" id="modal-trend-lbl">Historical trend</div>
+      <canvas id="modal-trend" height="70"></canvas></div>
+    <div class="detail-grid" id="modal-fp"></div>
     <div style="margin-bottom:14px">
       <div style="font-size:10px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.1em;margin-bottom:7px">
         Open Ports (${ports.length})</div>
@@ -8513,6 +10284,7 @@ function openModal(ip){
         <div class="alert-detail">${esc(v.description)}</div></div></div>`).join("")
         ||"<span style='color:var(--low);font-size:11px'>✓ No vulnerabilities</span>"}
     </div>`;
+  try{paintTrend(ip); paintFingerprint(d);}catch(e){}
   fetch(`/api/traffic/${ip}`).then(r=>r.json()).then(td=>{
     try{
       // Chart.js throws "Canvas is already in use" if the previous instance is
@@ -8536,6 +10308,7 @@ function closeModal(){
   document.getElementById("modal-overlay").classList.remove("open");
   curModal=null;
   if(modalChart){modalChart.destroy();modalChart=null;}
+  if(modalTrend){modalTrend.destroy();modalTrend=null;}
 }
 function rescan(){
   if(!curModal) return;
@@ -8588,6 +10361,9 @@ function nav(el,name){
   if(name==="traffic"){pollPackets(); pollVoip(); updateCapBadge();}
   if(name==="alerts"){renderAlerts(); loadDetections(true);}
   if(name==="activities"){actInit();}
+  if(name==="reports"){renderReports();}
+  if(name==="incidents"){renderIncidents();}
+  if(name==="attack"){renderAttack();}
 }
 
 // ── INTERNET SPEED TEST ──────────────────────────────────────────────────────
@@ -8832,6 +10608,12 @@ function fmt(b){
   if(b<1073741824)return(b/1048576).toFixed(1)+"MB";return(b/1073741824).toFixed(2)+"GB";
 }
 function sev2col(s){return{CRITICAL:"#ff2d55",HIGH:"#ff6b35",MEDIUM:"#ffd60a",LOW:"#30d158",INFO:"#636366"}[s]||"#636366";}
+// CVSS base-score colour ramp (0–10 from the server, never computed here)
+function cvssCol(v){
+  v=Number(v);
+  if(!isFinite(v)) return "var(--muted)";
+  return v>=9?"var(--crit)":v>=7?"var(--high)":v>=4?"var(--med)":v>0?"var(--low)":"var(--muted)";
+}
 function dtIcon(t){
   const map={
     "Mobile/Tablet":"📱","iPhone":"📱","iPad":"📋","iPhone/iPad":"📱",
@@ -9928,6 +11710,360 @@ function actInit() {
   actRefreshDeviceGrid();
 }
 
+// ── THEME ─────────────────────────────────────────────────────────────────
+// Both themes are the same variable set, so toggling only swaps --bg/--text
+// etc. on the root element; the canvases are re-themed explicitly because
+// Chart.js stores its colours in JS, not in CSS.
+function chartTheme(){
+  const light = document.documentElement.dataset.theme === "light";
+  return light ? {tick:"#5d6d80", grid:"#d3dbe6", legend:"#5d6d80"}
+               : {tick:"#3d5068", grid:"#1a2535", legend:"#8899aa"};
+}
+function rethemeCharts(){
+  if(typeof Chart === "undefined" || !Chart.instances) return;
+  const c = chartTheme();
+  Object.values(Chart.instances).forEach(ch => {
+    try{
+      Object.values(ch.options.scales || {}).forEach(sc => {
+        if(sc.ticks) sc.ticks.color = c.tick;
+        if(sc.grid)  sc.grid.color  = c.grid;
+      });
+      const lg = ch.options.plugins && ch.options.plugins.legend;
+      if(lg && lg.labels) lg.labels.color = c.legend;
+      ch.update("none");
+    }catch(e){}
+  });
+}
+function applyTheme(t){
+  document.documentElement.dataset.theme = (t === "light" ? "light" : "dark");
+  try{ localStorage.setItem("netron-theme", t); }catch(e){}
+  const b = document.getElementById("theme-btn");
+  if(b) b.textContent = (t === "light" ? "🌙 Dark" : "☀ Light");
+  rethemeCharts();
+}
+function toggleTheme(){
+  applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
+}
+
+// ── SESSIONS / ENGAGEMENT ──────────────────────────────────────────────────
+const SES = { data:null, at:0, scope:null };
+const REM_STATES = ["open","acknowledged","in_progress","fixed","risk_accepted"];
+function loadSessions(force){
+  if(!force && SES.data && Date.now()-SES.at < 8000) return Promise.resolve(SES.data);
+  SES.at = Date.now();
+  return fetch("/api/sessions").then(r=>r.json())
+    .then(d=>{SES.data=d; return d;}).catch(()=>SES.data);
+}
+function curSid(){ return (SES.data && SES.data.current) || ""; }
+function curSession(){
+  const d=SES.data; if(!d) return null;
+  return (d.sessions||[]).find(s=>s.id===d.current) || null;
+}
+function reportDlFor(sid, fmt){
+  if(!sid) return;
+  window.open(`/api/report/${encodeURIComponent(sid)}.${fmt||"html"}`,"_blank");
+}
+function reportDl(fmt){
+  const sid=curSid();
+  if(!sid){toast({title:"No session",detail:"Wait for the first scan",severity:"INFO"});return;}
+  reportDlFor(sid, fmt);
+}
+function sessionNew(){
+  const inp=document.getElementById("ses-name");
+  const name=((inp&&inp.value)||"").trim();
+  authFetch("/api/sessions/new",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({name})})
+   .then(r=>r.json()).then(d=>{
+     if(inp) inp.value="";
+     toast({title:"Session opened",detail:(d.session||{}).name||"",severity:"INFO"});
+     loadSessions(true).then(renderReports);
+   }).catch(()=>{});
+}
+function sessionClose(){
+  const sid=curSid();
+  if(!sid) return;
+  authFetch(`/api/sessions/${encodeURIComponent(sid)}/close`,{method:"POST"})
+   .then(r=>r.json()).then(d=>{
+     toast({title:"Session closed",detail:(d.closed||{}).name||"",severity:"INFO"});
+     loadSessions(true).then(renderReports);
+   }).catch(()=>{});
+}
+function renderReports(){
+  loadSessions().then(d=>{
+    const cur=curSession();
+    const meta=document.getElementById("ses-meta");
+    if(meta) meta.innerHTML = cur
+      ? `<span class="meta-chip">session <b>${esc(cur.name)}</b> · ${esc(cur.id)}</span>`+
+        `<span class="meta-chip">opened ${esc(cur.created||"")}</span>`+
+        `<span class="meta-chip">${cur.findings||0} finding(s)</span>`+
+        ((cur.scope||[]).length?`<span class="meta-chip">scope: ${esc((cur.scope||[]).join(", "))}</span>`:"")
+      : `<span class="meta-chip" style="color:var(--orange);border-color:currentColor">no open session yet</span>`;
+    const list=document.getElementById("ses-list");
+    if(list) list.innerHTML=(d.sessions||[]).slice().reverse().map(s=>`
+      <div class="ses-row ${s.id===d.current?"cur":""}">
+        <span class="ip" style="font-size:11px">${esc(s.id)}</span>
+        <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis">${esc(s.name)}</span>
+        <span class="meta-chip">${esc(s.status||"open")}</span>
+        <span class="meta-chip">${s.findings||0} finding(s)</span>
+        <button class="btn" style="padding:2px 8px;font-size:10px"
+          onclick="reportDlFor('${esc(s.id)}','html')">HTML</button>
+        <button class="btn" style="padding:2px 8px;font-size:10px"
+          onclick="reportDlFor('${esc(s.id)}','pdf')">PDF</button>
+      </div>`).join("") || "<div style='color:var(--muted);font-size:11px'>No sessions recorded yet.</div>";
+    renderRemediation(cur);
+  });
+  loadScope();
+}
+function renderRemediation(cur){
+  const box=document.getElementById("rem-list");
+  if(!box) return;
+  if(!cur){box.innerHTML="<div style='color:var(--muted);font-size:11px'>Open a session to track remediation.</div>";return;}
+  fetch(`/api/session/${encodeURIComponent(cur.id)}`).then(r=>r.json()).then(rep=>{
+    const rows=(rep.findings||[]).slice().sort((a,b)=>(b.cvss||0)-(a.cvss||0));
+    el("rem-note", `${rows.length} finding(s) · state changes are kept in an audit trail`);
+    box.innerHTML=rows.map(f=>`
+      <div class="alert-card" style="margin-bottom:6px">
+        <div class="alert-bar" style="background:${sev2col(f.severity)}"></div>
+        <div style="flex:1;min-width:0">
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            <span class="badge-sev sev-${esc(f.severity)}">${esc(f.severity)}</span>
+            <strong>${esc(f.service)}</strong>
+            <span class="mono" style="color:var(--accent2);font-size:11px">:${esc(f.port)}</span>
+            <span class="ip" style="font-size:11px">${esc(f.ip)}</span>
+            ${f.cvss!=null?`<span class="cvss" style="color:${cvssCol(f.cvss)}">CVSS ${f.cvss}</span>`:""}
+            <select class="rem-sel" onchange="setRem('${esc(cur.id)}','${esc(f.key)}',this.value)">
+              ${REM_STATES.map(s=>`<option value="${s}" ${s===f.state?"selected":""}>${s.replace("_"," ")}</option>`).join("")}
+            </select>
+            <button class="btn" style="padding:2px 8px;font-size:10px"
+              onclick="remAssign('${esc(cur.id)}','${esc(f.key)}')">assign / note</button>
+            ${f.present===false?`<span class="meta-chip" style="color:var(--orange)">not in last sweep</span>`:""}
+          </div>
+          <div class="alert-detail">${esc(f.description||"")}</div>
+          <div style="font-size:10px;color:var(--muted);margin-top:2px">
+            ${esc(f.owner?"owner: "+f.owner:"unassigned")}${f.note?" · "+esc(f.note):""}
+            ${(f.history||[]).length?" · "+f.history.length+" state change(s)":""}</div>
+        </div>
+      </div>`).join("") || "<div style='color:var(--muted);font-size:11px'>This session has no findings yet.</div>";
+  }).catch(()=>{});
+}
+function setRem(sid,key,state){
+  authFetch("/api/remediation",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({session:sid,key:key,state:state})})
+   .then(r=>r.json()).then(d=>{
+     if(d.error){toast({title:"Remediation refused",detail:d.error,severity:"HIGH"});return;}
+     toast({title:"Remediation updated",detail:key+" → "+state,severity:"INFO"});
+     renderReports();
+   }).catch(()=>{});
+}
+function remAssign(sid,key){
+  const owner=window.prompt("Owner responsible for the fix:","");
+  if(owner===null) return;
+  const note=window.prompt("Note / justification:","")||"";
+  authFetch("/api/remediation",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({session:sid,key:key,owner:owner,note:note})})
+   .then(r=>r.json()).then(d=>{
+     if(d.error){toast({title:"Remediation refused",detail:d.error,severity:"HIGH"});return;}
+     toast({title:"Assigned",detail:key,severity:"INFO"});
+     renderReports();
+   }).catch(()=>{});
+}
+function loadScope(){
+  fetch("/api/scope").then(r=>r.json()).then(s=>{
+    SES.scope=s;
+    el("scope-note", `${(s.allow||[]).length} authorized range(s) · ${s.refused_total||0} refused target(s) · source: ${s.source||"?"}`);
+    const box=document.getElementById("scope-box");
+    if(!box) return;
+    const allow=(s.allow||[]).map(r=>`<span class="meta-chip" style="color:var(--green);border-color:currentColor">${esc(r)}</span>`).join("")
+      || `<span class="meta-chip" style="color:var(--red);border-color:currentColor">nothing authorized — every scan is refused</span>`;
+    const refs=(s.refusals||[]).slice().reverse().map(r=>`
+      <div class="cov-row">
+        <span style="color:var(--red);font-size:10px;min-width:52px">refused</span>
+        <span class="ip" style="font-size:11px">${esc(r.target)}</span>
+        <span style="flex:1;min-width:0;color:var(--muted);font-size:10px">${esc(r.reason)}</span>
+        <span style="font-size:10px;color:var(--muted)">${esc(r.ts)}</span>
+      </div>`).join("");
+    box.innerHTML=
+      `<div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:11px 13px">`+
+      `<div style="display:flex;gap:6px;flex-wrap:wrap">${allow}</div>`+
+      `<div style="font-size:10px;color:var(--muted);margin-top:7px">Enforced on every sweep and rescan. `+
+      `Set <span class="mono">NETRON_SCOPE</span> to a comma-separated CIDR list to override. `+
+      `Scope file: <span class="mono">${esc(s.file||"")}</span></div></div>`+
+      (refs?`<div style="margin-top:8px;font-size:10px;color:var(--muted)">Out-of-scope targets refused (most recent first)</div>`+refs:"");
+  }).catch(()=>{});
+}
+
+// ── INCIDENTS + TIMELINE ──────────────────────────────────────────────────
+function renderIncidents(){
+  fetch("/api/incidents").then(r=>r.json()).then(d=>{
+    const rows=d.incidents||[];
+    el("inc-note", `${rows.length} correlated incident(s) — grouped by the detection engine`);
+    const box=document.getElementById("incidents-body");
+    if(!box) return;
+    box.innerHTML=rows.map(i=>`
+      <div class="alert-card" style="margin-bottom:6px">
+        <div class="alert-bar" style="background:${sev2col(i.severity)}"></div>
+        <div style="flex:1;min-width:0">
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            <span class="badge-sev sev-${esc(i.severity)}">${esc(i.severity)}</span>
+            <strong class="mono" style="font-size:11px">${esc(i.id)}</strong>
+            <span class="meta-chip">${i.alerts} alert(s)</span>
+            ${(i.hosts||[]).map(h=>`<span class="meta-chip">${esc(h)}</span>`).join("")}
+            <span style="font-size:10px;color:var(--muted);margin-left:auto">${esc(i.first)} → ${esc(i.last)}</span>
+            <button class="btn" style="padding:2px 9px;font-size:10px"
+              onclick="openTimeline('${esc(i.id)}')">Timeline →</button>
+          </div>
+          <div class="alert-detail">${esc((i.titles||[]).join(" · "))}</div>
+        </div>
+      </div>`).join("") || "<div style='color:var(--muted);padding:16px'>No correlated incidents yet.</div>";
+  }).catch(()=>{});
+}
+function openTimeline(iid){
+  fetch(`/api/incidents/${encodeURIComponent(iid)}`).then(r=>r.json()).then(d=>{
+    const rows=d.alerts||[];
+    document.getElementById("tl-title").textContent="Incident "+iid;
+    document.getElementById("tl-sub").textContent=`${rows.length} correlated alert(s), chronological`;
+    document.getElementById("tl-body").innerHTML=rows.map(a=>`
+      <div class="tl-row">
+        <div class="tl-dot" style="background:${sev2col(a.severity)}"></div>
+        <div style="flex:1;min-width:0">
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            <span class="mono" style="font-size:10px;color:var(--muted)">${esc(a.ts||"")}</span>
+            <span class="badge-sev sev-${esc(a.severity)}">${esc(a.severity)}</span>
+            <strong>${esc(a.title||"")}</strong>
+            ${a.attack?`<span class="meta-chip atk">${esc(a.attack)}</span>`:""}
+            ${a.rule?`<span class="meta-chip">${esc(a.rule)}</span>`:""}
+          </div>
+          <div class="alert-detail">${esc(a.detail||"")}</div>
+          <div style="font-size:10px;color:var(--muted)">${esc(a.ip||"")}${a.dst?" → "+esc(a.dst):""}${a.action?" · "+esc(a.action):""}</div>
+        </div>
+      </div>`).join("") || "<div style='color:var(--muted)'>No alerts in this incident.</div>";
+    document.getElementById("tl-overlay").classList.add("open");
+  }).catch(()=>{});
+}
+function closeTimeline(){document.getElementById("tl-overlay").classList.remove("open");}
+
+// ── ATT&CK COVERAGE ───────────────────────────────────────────────────────
+function renderAttack(){
+  fetch("/api/attack").then(r=>r.json()).then(d=>{
+    const t=d.techniques||[];
+    el("attack-note", `${t.length} technique(s) · ${d.rules_active}/${d.rules_total} rules active in this process`+
+       ((d.capture||{}).network_wide?" · network-wide capture":" · capture limited to this host"));
+    const box=document.getElementById("attack-body");
+    if(!box) return;
+    box.innerHTML=t.map(x=>{
+      const rs=x.rules||[];
+      const act=rs.filter(r=>r.active).length, tot=rs.length;
+      const pct=tot?Math.round(act*100/tot):0;
+      const why=[...new Set(rs.filter(r=>!r.active).map(r=>r.reason).filter(Boolean))];
+      const hits=rs.reduce((s,r)=>s+(r.hits||0),0);
+      return `<div class="cov-row">
+        <span class="meta-chip atk" style="min-width:78px;text-align:center">${esc(x.id)}</span>
+        <span style="flex:1;min-width:0">${esc(x.name)}<span style="color:var(--muted)"> · ${esc(x.family||"")}</span>
+          ${why.length?`<div style="font-size:9px;color:var(--orange)">inactive: ${esc(why.join(" / "))}</div>`:""}</span>
+        <span class="cov-bar"><i style="width:${pct}%;background:${act?"var(--accent)":"var(--border)"}"></i></span>
+        <span style="font-size:10px;color:var(--muted);min-width:70px;text-align:right">${act}/${tot} rules</span>
+        <span style="font-size:10px;color:var(--muted);min-width:48px;text-align:right">${hits} hits</span>
+      </div>`;
+    }).join("") || "<div style='color:var(--muted);padding:16px'>No detection rules loaded.</div>";
+  }).catch(()=>{});
+}
+
+// ── PER-HOST TRENDS + ASSET TAGGING (device modal) ────────────────────────
+let modalTrend=null;
+function paintTrend(ip){
+  fetch(`/api/trends/${encodeURIComponent(ip)}`).then(r=>r.json()).then(t=>{
+    const pts=t.points||[];
+    const cv=document.getElementById("modal-trend");
+    if(!pts.length){
+      el("modal-trend-lbl", `Historical trend — no samples yet, one is taken every ${t.interval||60}s`);
+      if(cv) cv.style.display="none";
+      return;
+    }
+    el("modal-trend-lbl", `Historical trend — ${pts.length} sample(s), one per ${t.interval||60}s`);
+    if(cv) cv.style.display="";
+    const c=chartTheme();
+    if(modalTrend){modalTrend.destroy();modalTrend=null;}
+    modalTrend=new Chart(document.getElementById("modal-trend"),{
+      type:"line",
+      data:{labels:pts.map(p=>p.ts),datasets:[
+        {label:"bytes in", data:pts.map(p=>p.bi||0), borderColor:"#00e5ff",tension:.35,pointRadius:0,borderWidth:1.4},
+        {label:"bytes out",data:pts.map(p=>p.bo||0), borderColor:"#7c4dff",tension:.35,pointRadius:0,borderWidth:1.4},
+        {label:"findings", data:pts.map(p=>p.vulns||0),borderColor:"#ffb300",borderDash:[4,3],tension:0,pointRadius:0,borderWidth:1.2,yAxisID:"y1"},
+      ]},
+      options:{animation:false,
+        plugins:{legend:{labels:{color:c.legend,boxWidth:10,font:{size:9}}}},
+        scales:{x:{ticks:{color:c.tick,maxTicksLimit:5,font:{size:9}},grid:{color:c.grid}},
+                y:{ticks:{color:c.tick,font:{size:9}},grid:{color:c.grid}},
+                y1:{position:"right",ticks:{color:c.tick,font:{size:9}},grid:{display:false}}}}
+    });
+  }).catch(()=>{});
+}
+function paintFingerprint(d){
+  const box=document.getElementById("modal-fp");
+  if(!box) return;
+  const dh=d.dhcp||{};
+  const conf=(d.os_confidence!=null?Math.round(d.os_confidence):null);
+  const chips=(arr)=>(arr||[]).map(e=>`<span class="meta-chip" style="font-size:9px">${esc(e)}</span>`).join("");
+  box.innerHTML=
+    kv("OS confidence", conf===null?"not scored":`${conf}%`)+
+    kv("DHCP class", dh.label?esc(dh.label)
+        :(dh.prl?`<span style="color:var(--orange)">unlabelled signature</span>`
+               :`<span style="color:var(--muted)">none seen</span>`))+
+    kv("DHCP source", dh.source?esc(dh.source):"—")+
+    kv("Asset criticality", `<span id="fp-crit" style="color:var(--muted)">…</span>`);
+  box.insertAdjacentHTML("beforeend",
+    `<div class="detail-card" style="grid-column:1/-1">
+      <div class="detail-key">Fingerprint evidence</div>
+      <div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:4px">${chips(d.os_evidence)||"<span style='color:var(--muted);font-size:10px'>none</span>"}</div>
+      ${(d.os_contradictions||[]).length?`<div style="font-size:10px;color:var(--orange);margin-top:5px">contradicts: ${esc(d.os_contradictions.join(", "))}</div>`:""}
+      ${dh.prl?`<div style="font-size:10px;color:var(--muted);margin-top:5px">option-55 PRL: <span class="mono">${esc(dh.prl)}</span></div>`:""}
+      ${dh.vendor_class?`<div style="font-size:10px;color:var(--muted);margin-top:2px">option-60: <span class="mono">${esc(dh.vendor_class)}</span></div>`:""}
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px" id="asset-tags"></div>
+    </div>`);
+  paintAssetTags(d);
+}
+function paintAssetTags(d){
+  const box=document.getElementById("asset-tags");
+  if(!box) return;
+  const mac=(d.mac||"").toUpperCase();
+  if(!mac || mac==="N/A"){
+    const crit=document.getElementById("fp-crit");
+    if(crit) crit.textContent="no MAC";
+    box.innerHTML="<span style='color:var(--muted);font-size:10px'>No MAC address — cannot tag this asset.</span>";
+    return;
+  }
+  fetch(`/api/asset/${encodeURIComponent(mac)}`).then(r=>r.json()).then(a=>{
+    const crit=document.getElementById("fp-crit");
+    if(crit){crit.textContent=a.criticality||"untagged";
+             crit.style.color=a.criticality?cvssCol({LOW:2,MEDIUM:5,HIGH:8,CRITICAL:9.5}[a.criticality]):"var(--muted)";}
+    const tags=(a.tags||[]).map(t=>`<span class="meta-chip">${esc(t)}</span>`).join("");
+    box.innerHTML=
+      `<span style="font-size:10px;color:var(--muted)">criticality:</span>`+
+      ["LOW","MEDIUM","HIGH","CRITICAL"].map(c=>
+        `<button class="btn" style="padding:1px 8px;font-size:10px;${(a.criticality===c)?"border-color:var(--accent);color:var(--accent)":""}"
+          onclick="tagAsset('${esc(mac)}','${c}')">${c}</button>`).join("")+
+      `<span style="font-size:10px;color:var(--muted);margin-left:6px">owner: ${esc(a.owner||"—")}</span>`+
+      (tags?`<span style="display:flex;gap:4px;flex-wrap:wrap;margin-left:6px">${tags}</span>`:"")+
+      `<div style="font-size:9px;color:var(--muted);margin-top:5px;width:100%">`+
+        `every change is stored with your justification in the asset history`+
+        `${a.justification?" · current: "+esc(a.justification):""}</div>`;
+  }).catch(()=>{});
+}
+function tagAsset(mac, crit){
+  const why=window.prompt(`Why is this asset ${crit}? (stored in the audit trail)`, "");
+  if(why===null) return;
+  authFetch("/api/asset",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({mac:mac,criticality:crit,justification:why})})
+   .then(r=>r.json()).then(d=>{
+     if(d.error){toast({title:"Tag refused",detail:d.error,severity:"HIGH"});return;}
+     toast({title:"Asset tagged",detail:mac+" → "+crit,severity:"INFO"});
+     if(curModal) paintFingerprint(S.devices[curModal]||{});
+   }).catch(()=>{});
+}
+
+// restore the saved theme on load
+try{applyTheme(document.documentElement.dataset.theme==="light"?"light":"dark");}catch(e){}
+
 // Clock
 setInterval(()=>{const e=document.getElementById("hdr-time");if(e)e.textContent=new Date().toLocaleTimeString();},1000);
 
@@ -9980,6 +12116,9 @@ if __name__ == "__main__":
         print("\n[!] Not root - packet capture uses psutil, OS detect uses heuristics.")
         print("    For full features: sudo python3 netron.py\n")
     monitor.start()
+    # Historical per-host trends and the finding session start with the process.
+    trend_load()
+    threading.Thread(target=trend_loop, name="trends", daemon=True).start()
     print_banner()
     print("  Press Ctrl+C to stop.\n")
     try:
