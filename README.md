@@ -55,6 +55,8 @@
 - 🌓 **Dark / light theme** — Toggle, remembered per browser
 - 🖥️ **Multi-view Sidebar** — Overview, Devices, Live Traffic, Alerts, Vulnerabilities, Open Ports,
   Bandwidth, Activities, Reports, Incidents, ATT&CK
+- 🚀 **Large networks** — A bounded deep-scan queue, a re-identification window that widens with
+  fleet size, and a device table that lists the first 400 hosts and says how many it left out
 
 ---
 
@@ -120,6 +122,13 @@ findings, trend samples, DHCP library, scope file). Useful environment variables
 `NETRON_PORT`, `NETRON_HOST`, `NETRON_SCOPE` (authorized CIDRs),
 `NETRON_SCOPE_FILE`, `NETRON_SESSIONS`, `NETRON_TRENDS`, `NETRON_DHCP_LIBRARY`,
 `NETRON_AUTH_LOG`.
+
+Deep identification runs through a bounded queue, and the re-identification
+window (`NETRON_ID_INTERVAL`, default 300 s) is stretched on big networks so one
+pass can finish: the window is the larger of the floor and 1.25× the measured
+pass time (`hosts × per-host cost ÷ scan workers`, `NETRON_SCAN_WORKERS`,
+default 24). The Devices table renders the first 400 hosts and prints the total it is not showing, so a fleet of thousands
+stays responsive rather than painting every row on every update.
 
 ---
 

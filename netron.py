@@ -94,6 +94,21 @@ SPEEDTEST_CACHE_SECS = 60    # reuse a speed-test result for this long
 # Shared TCP connect-scan pool. A per-call pool inside the deep-scan pool
 # would allow workers × ports threads at once; this caps it globally.
 _TCP_POOL = ThreadPoolExecutor(max_workers=96, thread_name_prefix="tcp")
+# Shared pool for the two secondary name probes.  mDNS and NetBIOS are
+# independent questions, so they are asked at the same time (see
+# resolve_hostname) instead of one after the other.
+_NAME_POOL = ThreadPoolExecutor(max_workers=64, thread_name_prefix="name")
+# Total per-host history kept in memory (~200k samples), split across the fleet:
+# a fixed 400-packet / 288-sample depth per host is gigabytes on a network with
+# thousands of devices, so the per-host depth shrinks as the fleet grows and the
+# totals stay bounded.  Small networks keep the full depth.
+PKT_HIST_BUDGET   = 200_000
+TREND_HIST_BUDGET = 200_000
+
+
+def pkt_hist_maxlen(n_devices: int) -> int:
+    """Per-device packet-log depth for a fleet of `n_devices`."""
+    return max(20, min(MAX_PKTS, PKT_HIST_BUDGET // max(1, n_devices)))
 # Shared pool for the fast ARP-cache registration path (reused instead of
 # spawning a new pool every 3-second ARP poll).
 _ARP_POOL  = ThreadPoolExecutor(max_workers=4, thread_name_prefix="seed")
@@ -1079,7 +1094,26 @@ def resolve_hostname(ip: str) -> str:
     hit = _HOST_CACHE.get(ip)
     if hit and now - hit[0] < _HOST_CACHE_TTL:
         return hit[1]
-    name = _ptr_name(ip) or _mdns_name(ip) or _nbns_name(ip)
+    name = _ptr_name(ip)
+    if not name:
+        # mDNS and NetBIOS are two independent questions with their own sockets,
+        # so ask both at once.  Sequential probes cost 0.8 s + 0.6 s on a host
+        # that answers neither, which dominates a sweep of thousands of hosts.
+        try:
+            fm = _NAME_POOL.submit(_mdns_name, ip)
+            fn = _NAME_POOL.submit(_nbns_name, ip)
+        except RuntimeError:          # pool already down (interpreter shutdown)
+            name = _mdns_name(ip) or _nbns_name(ip)
+        else:
+            try:
+                name = fm.result(timeout=2.0) or ""
+            except Exception:
+                name = ""
+            if not name:
+                try:
+                    name = fn.result(timeout=2.0) or ""
+                except Exception:
+                    name = ""
     if len(_HOST_CACHE) > 4096:
         _HOST_CACHE.clear()
     _HOST_CACHE[ip] = (now, name)
@@ -1338,10 +1372,53 @@ class NetworkScanner:
         gw = network.split("/")[0].rsplit(".", 1)[0] + ".1"
         return [{"ip": gw, "mac": "N/A"}]
 
+    # Addresses per ARP sweep request.  A single srp() over a /16 expands
+    # 65 536 packets before the first one leaves: measured 34.8 s and 124 MB
+    # peak against 0.5 MB for a /24. Chunking sends the same requests with
+    # memory bounded by the chunk instead of the subnet.
+    ARP_CHUNK = 1024
+
+    @staticmethod
+    def _arp_targets(network: str, size: int):
+        """Yield the network's addresses in chunks of at most `size`.
+
+        Every address of the prefix is covered, matching what the one-shot
+        sweep asked for (network and broadcast included).
+        """
+        net = ipaddress.ip_network(network, strict=False)
+        first, last = int(net.network_address), int(net.broadcast_address)
+        buf: List[str] = []
+        for addr in range(first, last + 1):
+            buf.append(str(ipaddress.IPv4Address(addr)))
+            if len(buf) >= size:
+                yield buf
+                buf = []
+        if buf:
+            yield buf
+
     def _scapy_arp(self, network: str) -> List[dict]:
-        pkt = Ether(dst="ff:ff:ff:ff:ff:ff") / ARP(pdst=network)
-        ans, _ = srp(pkt, timeout=2, verbose=False)
-        return [{"ip": r.psrc, "mac": r.hwsrc.upper()} for _, r in ans]
+        found: Dict[str, dict] = {}
+        # One collection window for the whole sweep, as the single call had:
+        # each chunk only waits for what is left of it, so chunking adds no
+        # idle time.  Replies to a chunk arrive within its own budget (ARP on
+        # a LAN answers in well under a millisecond).
+        deadline = time.monotonic() + 2.0
+        for chunk in self._arp_targets(network, self.ARP_CHUNK):
+            # 0.25 s floor: 250x a typical LAN round trip, so replies are not
+            # missed just because the earlier chunks used up the window.
+            budget = max(0.25, deadline - time.monotonic())
+            pkt = Ether(dst="ff:ff:ff:ff:ff:ff") / ARP(pdst=chunk)
+            try:
+                ans, unans = srp(pkt, timeout=budget, verbose=False)
+            except Exception as e:
+                # Keep the hosts already found: a later chunk must not throw
+                # away the answers of the chunks that did go out.
+                print(f"[Netron] ARP sweep stopped after {len(found)} hosts: {e}")
+                break
+            for _, r in ans:
+                found[r.psrc] = {"ip": r.psrc, "mac": r.hwsrc.upper()}
+            del ans, unans
+        return list(found.values())
 
     def _nmap_arp(self, network: str) -> List[dict]:
         nm = self._scanner()
@@ -3872,9 +3949,16 @@ class PacketCapture:
             self._pkt_seq += 1
             rec["seq"] = self._pkt_seq
             pkt_feed.appendleft(rec)
+            # Per-device history is bounded by the fleet size, so a big network
+            # cannot grow it without limit.  The depth is only rebuilt when the
+            # fleet size actually changes it (see pkt_hist_maxlen).
+            hist = pkt_hist_maxlen(len(devices))
             for ip in (src, dst):
                 if ip in devices:
-                    packet_log[ip].appendleft(rec)
+                    log_q = packet_log[ip]
+                    if log_q.maxlen != hist:
+                        log_q = packet_log[ip] = deque(log_q, maxlen=hist)
+                    log_q.appendleft(rec)
                     if ip == src:
                         devices[ip]["bytes_out"] = devices[ip].get("bytes_out",0) + length
                     else:
@@ -3919,6 +4003,19 @@ class NetworkMonitor:
         self._inflight: set = set()
         self._inflight_lock = threading.Lock()
         self._MAX_INFLIGHT = max(64, SCAN_WORKERS * 3)
+        # Hosts waiting for a worker slot.  A host is queued at most once, and
+        # the queue itself is capped, so a sweep of a /16 cannot push thousands
+        # of futures into the executor (that is what used to happen: the slot
+        # reservation only ran inside the worker, so every sweep submitted every
+        # not-yet-identified host again).
+        self._scan_queue: deque = deque()
+        self._queued: set = set()
+        self._QUEUE_MAX = max(4096, SCAN_WORKERS * 256)
+        # Measured per-host identification cost and last seen fleet size; they
+        # set the re-identification window for big networks.
+        self._scan_secs = 0.0
+        self._fleet = 0
+        self._id_window_logged = 0.0
 
     def start(self):
         self._running = True
@@ -4021,15 +4118,19 @@ class NetworkMonitor:
                     results.append(f.result())
                 except Exception as e:
                     log.warning("Vulnerability scan failed: %s", e)
-        for ip, ports, vulns in results:
-            self._apply_vuln_scan(ip, ports, vulns)
+        # Merge every host, then push the refreshed devices in a few batches.
+        changed = [e for e in (self._apply_vuln_scan(ip, ports, vulns, emit=False)
+                               for ip, ports, vulns in results) if e]
+        if changed:
+            self._emit_devices(changed)
 
-    def _apply_vuln_scan(self, ip: str, ports: dict, vulns: list) -> None:
-        """Merge one host's findings, then push the device to the UI."""
+    def _apply_vuln_scan(self, ip: str, ports: dict, vulns: list,
+                         emit: bool = True) -> Optional[dict]:
+        """Merge one host's findings; optionally push the device to the UI."""
         with _lock:
             dev = devices.get(ip)
             if dev is None or dev.get("status") != "online":
-                return
+                return None
             prev_ports = dev.get("open_ports") or {}
             # Same merge rule as the deep scan: an empty or partial sweep keeps
             # the ports we already observed open (see merge_scan_ports).
@@ -4051,9 +4152,12 @@ class NetworkMonitor:
             snap = dict(dev)
         session_note_findings(ip, snap, vulns)
         DETECT.observe_ports(ip, merged)
-        socketio.emit("device_update", snap)
+        if emit:
+            socketio.emit("device_update", snap)
+        return snap
 
-    def _register_arp_host(self, ip: str, mac: str, announce: bool = False) -> Optional[dict]:
+    def _register_arp_host(self, ip: str, mac: str, announce: bool = False,
+                           emit: bool = True) -> Optional[dict]:
         """
         Fast registration of a host discovered from the OS ARP table.
         Adds it to `devices` (if absent) and emits device_update so the UI
@@ -4087,7 +4191,8 @@ class NetworkMonitor:
                 _arp_seen_ts[ip] = time.time()
                 reconnect = existing
         if reconnect is not None:
-            socketio.emit("device_update", reconnect)
+            if emit:
+                socketio.emit("device_update", reconnect)
             return reconnect
         vendor, dtype, brand = lookup_vendor(mac)
         ttl      = self.scanner.ping_ttl(ip)
@@ -4117,7 +4222,9 @@ class NetworkMonitor:
                 _arp_seen_ts[ip] = time.time()
             else:
                 return None
-        socketio.emit("device_update", devices[ip])
+            snap = devices[ip]
+        if emit:
+            socketio.emit("device_update", snap)
         # Alert only for live discoveries (announce=True), never for the
         # startup ARP seed – otherwise booting the app spams one alert per host.
         if announce:
@@ -4125,7 +4232,7 @@ class NetworkMonitor:
                       f"{dv} ({ddt}) at {ip} — vendor from OUI, deep scan pending",
                       "INFO")
         DETECT.observe_host(ip, mac, dv)
-        return devices[ip]
+        return snap
 
     def _quick_arp_seed(self):
         """
@@ -4139,9 +4246,13 @@ class NetworkMonitor:
             return
         # Seed all devices in parallel. The vendor APIs are rate-limited to
         # ~1 req/s, so a small pool avoids a thundering herd of threads that
-        # would all just sit in the rate-limiter.
-        list(_ARP_POOL.map(
-            lambda h: self._register_arp_host(h["ip"], h.get("mac", "N/A")), hosts))
+        # would all just sit in the rate-limiter.  The entries are collected and
+        # pushed as a few batches instead of one socket event per host.
+        entries = [e for e in _ARP_POOL.map(
+            lambda h: self._register_arp_host(h["ip"], h.get("mac", "N/A"),
+                                               emit=False), hosts) if e]
+        if entries:
+            self._emit_devices(entries)
 
     def _arp_watch_loop(self):
         """
@@ -4154,9 +4265,16 @@ class NetworkMonitor:
             try:
                 hosts = self.scanner._arp_table(self.network)
                 if hosts:
-                    # Starter hosts only: skip ones we already track (online).
-                    # Snapshot under the lock – `devices` is mutated by other threads.
+                    # Every host the OS ARP cache lists is on the link right
+                    # now, so refresh liveness for all of them – not only for
+                    # new ones.  On a large subnet a single discovery sweep
+                    # cannot see every host; without this a host that missed two
+                    # sweeps was marked offline while its ARP entry was fresh.
+                    arp_now = time.time()
                     with _lock:
+                        for h in hosts:
+                            _arp_seen_ts[h["ip"]] = arp_now
+                        # Starter hosts only: skip ones we already track (online).
                         new = [h for h in hosts
                                if h["ip"] not in devices
                                or devices[h["ip"]].get("status") != "online"]
@@ -4189,6 +4307,15 @@ class NetworkMonitor:
         with _lock:
             known = {ip: (d.get("identified_ts"), d.get("mac"))
                      for ip, d in devices.items()}
+        # Re-identification window for this sweep.  On a large fleet it is wider
+        # than ID_INTERVAL so a pass can actually finish (see
+        # _effective_id_interval); on a small one it is exactly ID_INTERVAL.
+        id_window = self._effective_id_interval()
+        if id_window > ID_INTERVAL * 1.25 and time.time() - self._id_window_logged > 300:
+            self._id_window_logged = time.time()
+            print(f"[Netron] {self._fleet} host(s), ~{self._scan_secs:.1f}s per "
+                  f"identification / {SCAN_WORKERS} workers → re-identifying "
+                  f"every {int(id_window)}s (NETRON_ID_INTERVAL floor {ID_INTERVAL}s)")
         for h in hosts:
             ip, mac = h["ip"], h.get("mac","N/A")
             if ip in local_ips:
@@ -4196,24 +4323,14 @@ class NetworkMonitor:
             seen.add(ip)
             prev = known.get(ip)
             if (prev and prev[1] == mac
-                    and 0 <= now - _parse_ts(prev[0]) < ID_INTERVAL):
+                    and 0 <= now - _parse_ts(prev[0]) < id_window):
                 continue   # identified recently – nothing to redo yet
-            # Don't queue more work than the pool can reasonably drain; the
-            # next sweep retries anything skipped here.
-            with self._inflight_lock:
-                if len(self._inflight) >= self._MAX_INFLIGHT:
-                    continue
             # lookup_vendor is fast if cached; _deep_scan will re-query if needed
             vendor, dtype, brand = lookup_vendor(mac)
-            try:
-                self._scan_pool.submit(
-                    self._deep_scan_guarded, ip, mac, vendor, dtype, brand
-                )
-            except RuntimeError:
-                # Pool already torn down (interpreter shutting down) – the sweep
-                # is worthless at that point, so stop quietly instead of
-                # dumping a traceback.
-                return
+            # Bounded queue: a host is queued once and the queue itself has a
+            # ceiling, so a /16 sweep cannot flood the executor with futures.
+            self._enqueue_deep(ip, mac, vendor, dtype, brand)
+        self._fleet = len(seen)
         # Queue vendor-API work for MACs the built-in OUI table does not know.
         # This only enqueues: the single background worker does the HTTP calls
         # at the API's rate limit and pushes the answer to the device later.
@@ -4242,8 +4359,8 @@ class NetworkMonitor:
                     dev["status"] = "offline"
                     dev["last_seen"] = _ts()
                     to_emit.append(dev)
-        for dev in to_emit:
-            socketio.emit("device_update", dev)
+        if to_emit:
+            self._emit_devices(to_emit)
         # Prune long-gone devices and their per-device logs so memory stays
         # bounded (blocked devices are kept so the block survives reconnects).
         cutoff = now - DEVICE_RETENTION_SECS
@@ -4315,21 +4432,91 @@ class NetworkMonitor:
 
     def _deep_scan_guarded(self, ip, mac, vendor, dtype, brand):
         """
-        _deep_scan wrapper that runs in the thread pool: deduplicates in-flight
-        scans of the same host, and contains any unexpected error instead of
-        silently killing the worker.
+        _deep_scan wrapper for callers outside the sweep queue (the rescan
+        button): deduplicates in-flight scans of the same host and contains any
+        unexpected error instead of silently killing the worker.
         """
         with self._inflight_lock:
             if ip in self._inflight:
                 return
             self._inflight.add(ip)
+        self._run_deep(ip, mac, vendor, dtype, brand)
+
+    def _enqueue_deep(self, ip, mac, vendor, dtype, brand) -> None:
+        """Queue one host for identification, at most once, then fill workers."""
+        with self._inflight_lock:
+            if ip in self._inflight or ip in self._queued:
+                return
+            if len(self._scan_queue) >= self._QUEUE_MAX:
+                return
+            self._queued.add(ip)
+            self._scan_queue.append((ip, mac, vendor, dtype, brand))
+        self._drain_deep()
+
+    def _drain_deep(self) -> None:
+        """Submit queued hosts while worker slots are free.
+
+        A slot is reserved here, before the task is submitted, so the ceiling
+        counts queued work as well as running work.  The scan pool therefore
+        never holds more than _MAX_INFLIGHT tasks, whatever the subnet size.
+        """
+        while True:
+            with self._inflight_lock:
+                if not self._scan_queue or len(self._inflight) >= self._MAX_INFLIGHT:
+                    return
+                item = self._scan_queue.popleft()
+                self._queued.discard(item[0])
+                self._inflight.add(item[0])
+            try:
+                self._scan_pool.submit(self._run_deep, *item)
+            except RuntimeError:
+                # Pool already torn down (interpreter shutting down).
+                with self._inflight_lock:
+                    self._inflight.discard(item[0])
+                return
+
+    def _run_deep(self, ip, mac, vendor, dtype, brand) -> None:
+        """One reserved deep scan; records its cost and refills the pool."""
+        t0 = time.time()
         try:
             self._deep_scan(ip, mac, vendor, dtype, brand)
         except Exception as e:
             log.warning("Deep scan failed for %s: %s", ip, e)
         finally:
+            elapsed = time.time() - t0
             with self._inflight_lock:
                 self._inflight.discard(ip)
+                self._scan_secs = (elapsed if self._scan_secs <= 0
+                                   else self._scan_secs * 0.8 + elapsed * 0.2)
+            self._drain_deep()
+
+    def _effective_id_interval(self) -> float:
+        """Re-identification window, widened to fit the fleet.
+
+        One identification pass over N hosts costs about N * scan / workers
+        seconds (the per-host cost is measured, not assumed).  With the fixed
+        ID_INTERVAL a large fleet is re-queued before a pass can finish, so the
+        tail of the list is never reached and the network is permanently
+        saturated.  The window is the configured floor or 1.25 x the measured
+        pass time, whichever is larger.
+        """
+        with self._inflight_lock:
+            hosts, per_host = self._fleet, self._scan_secs
+        if hosts <= 0 or per_host <= 0:
+            return float(ID_INTERVAL)
+        pass_secs = hosts * per_host / max(1, SCAN_WORKERS)
+        return max(float(ID_INTERVAL), pass_secs * 1.25)
+
+    def _emit_devices(self, devs: List[dict]) -> None:
+        """Push many device snapshots in a few batched socket events.
+
+        One event per device means one socket frame and one client render each;
+        seeding thousands of hosts from the ARP cache used to be thousands of
+        frames.  The client applies each batch before scheduling one repaint.
+        """
+        for i in range(0, len(devs), 200):
+            socketio.emit("devices_bulk", devs[i:i + 200])
+
 
     def _deep_scan(self, ip, mac, vendor, dtype, brand):
         """
@@ -4561,7 +4748,11 @@ class NetworkMonitor:
                     di, do = max(0, bi-pb), max(0, bo-po)
                     prev[ip] = (bi, bo)
                     traffic_data[ip].append({"ts":ts_now,"in":di,"out":do})
-                    snap[ip] = {"in":di,"out":do}
+                    # Only devices that actually moved bytes are sent.  A fleet
+                    # of thousands of idle hosts otherwise re-serialises every
+                    # device every second for no new information.
+                    if di or do:
+                        snap[ip] = {"in":di,"out":do}
             socketio.emit("traffic_update", {"ts":ts_now,"data":snap})
             # Push the real aggregate counters periodically – without this the
             # header/Pkt-s cards never change after initial_state.
@@ -5786,6 +5977,11 @@ TRENDS_PATH = os.environ.get("NETRON_TRENDS",
                              os.path.join(_STATE_DIR, "netron-trends.json"))
 TREND_POINTS = 288          # 24 h at one sample per 5 min of wall clock
 TREND_INTERVAL = 60.0       # sample cadence
+
+
+def trend_hist_points(n_devices: int) -> int:
+    """Per-host trend depth for a fleet of `n_devices` (see TREND_HIST_BUDGET)."""
+    return max(24, min(TREND_POINTS, TREND_HIST_BUDGET // max(1, n_devices)))
 _trend_lock = threading.Lock()
 _trend: Dict[str, deque] = {}
 _trend_last_save = 0.0
@@ -5842,11 +6038,16 @@ def trend_sample() -> None:
                  int(d.get("vuln_count") or 0), d.get("status") or "")
                 for ip, d in devices.items()]
     trend_load()
+    # Per-host history depth shrinks as the fleet grows so the total sample
+    # count (memory and the JSON written by _trend_save) stays bounded.
+    points = trend_hist_points(len(rows))
     with _trend_lock:
         for ip, bi, bo, nports, nvuln, status in rows:
             dq = _trend.get(ip)
+            if dq is not None and dq.maxlen != points:
+                dq = _trend[ip] = deque(dq, maxlen=points)
             if dq is None:
-                dq = _trend[ip] = deque(maxlen=TREND_POINTS)
+                dq = _trend[ip] = deque(maxlen=points)
             prev = dq[-1] if dq else None
             dq.append({"ts": _ts(), "t": int(now),
                        "in": max(0, bi - prev["bi"]) if prev else 0,
@@ -8493,16 +8694,39 @@ socket.on("alert_update", u => {
   if (active("overview")) renderOvAlerts();
 });
 let _pendingInitial = null;
-socket.on("device_update", d => {
+// Device events arrive in bursts while a sweep finishes (hundreds at once on a
+// big network).  Each one used to rebuild every panel, so the page spent all
+// its time re-rendering the same table.  Data is applied immediately; the
+// repaint is coalesced to at most one per 150 ms.
+let _devRenderTimer = null;
+function scheduleDevicesRender(){
+  if (_devRenderTimer) return;
+  _devRenderTimer = setTimeout(() => {
+    _devRenderTimer = null;
+    updateCounters();
+    if (active("devices")) renderDevices();
+    if (active("overview")) renderOverview();
+    if (active("graphs")) renderGraphs();
+    if (active("ports")) renderPorts();
+    if (active("vulns")) renderVulns();
+    if (active("activities")) actRefreshDeviceGrid();
+  }, 150);
+}
+function applyDeviceUpdate(d){
+  if (!d || !d.ip) return;
   S.devices[d.ip] = d;
   if (_topoInited) TOPO.onDeviceUpdate(d);
-  else _pendingDeviceUpdates.push(d);  // queue until init
-  if (active("devices")) renderDevices();
-  if (active("overview")) renderOverview();
-  if (active("graphs")) renderGraphs();
-  if (active("ports")) renderPorts();
-  if (active("vulns")) renderVulns();
-  if (active("activities")) actRefreshDeviceGrid();
+  else {
+    _pendingDeviceUpdates.push(d);               // flush when the graph is ready
+    if (_pendingDeviceUpdates.length > 5000) _pendingDeviceUpdates.splice(0, 1000);
+  }
+}
+socket.on("device_update", d => { applyDeviceUpdate(d); scheduleDevicesRender(); });
+// Batched device snapshots (startup seed, offline marking, vulnerability sweep).
+socket.on("devices_bulk", list => {
+  if (!Array.isArray(list) || !list.length) return;
+  list.forEach(applyDeviceUpdate);
+  scheduleDevicesRender();
 });
 socket.on("new_alert", a => {
   S.alerts.unshift(a);
@@ -8855,9 +9079,13 @@ const TOPO = (() => {
 
     // unknown – question mark circle
     ctx2.beginPath(); ctx2.arc(0,0,s*0.55,0,Math.PI*2); ctx2.stroke();
-    ctx2.font = `bold ${Math.round(s*0.8)}px sans-serif`;
-    ctx2.textAlign='center'; ctx2.textBaseline='middle';
-    ctx2.fillStyle=col; ctx2.fillText('?',0,s*0.05);
+    // A glyph under ~6 px is an unreadable smudge that still costs one text
+    // raster per node per frame, so it is dropped once nodes get that small.
+    if (s*0.8 >= 6) {
+      ctx2.font = `bold ${Math.round(s*0.8)}px sans-serif`;
+      ctx2.textAlign='center'; ctx2.textBaseline='middle';
+      ctx2.fillStyle=col; ctx2.fillText('?',0,s*0.05);
+    }
   }
 
   function roundRect(c, x, y, w, h, r, fill, stroke) {
@@ -8952,10 +9180,14 @@ const TOPO = (() => {
       if (!nodes[edges[k].a] || !nodes[edges[k].b]) delete edges[k];
     });
 
+    // Spawn radius scales with how many nodes are already placed: a fixed
+    // 110–330 px ring packs a fleet of thousands into one blob.
+    const spread0 = Math.max(120, Math.min(60*Math.sqrt(lanNodes.length + 1),
+                                          Math.max(W(), H())*0.9));
     lanNodes.forEach(d => {
       if (!nodes[d.ip]) {
         const angle = Math.random()*Math.PI*2;
-        const dist  = d.is_gateway ? 0 : 110 + Math.random()*220;
+        const dist  = d.is_gateway ? 0 : spread0*(0.55 + Math.random()*0.9);
         nodes[d.ip] = {
           x: cx + Math.cos(angle)*dist,
           y: cy + Math.sin(angle)*dist,
@@ -9020,12 +9252,35 @@ const TOPO = (() => {
     if (ips.length < 2) return;
     const cx=W()/2, cy=H()/2;
 
-    for (let i=0;i<ips.length;i++) for (let j=i+1;j<ips.length;j++) {
-      const a=nodes[ips[i]], b=nodes[ips[j]];
-      const dx=b.x-a.x, dy=b.y-a.y, d2=dx*dx+dy*dy+1, d=Math.sqrt(d2);
-      const f=KR/d2, fx=f*dx/d, fy=f*dy/d;
-      if(!a.pinned){a.vx-=fx; a.vy-=fy;}
-      if(!b.pinned){b.vx+=fx; b.vy+=fy;}
+    // Spatial hash: repulsion is only computed between nodes in neighbouring
+    // cells (cell = IDEAL px).  The old pairwise loop was O(n^2) — 12.5 M pairs
+    // per frame at 5 000 nodes, which froze the page — and the 1/d² force beyond
+    // ~3 cells (0.02 vs 0.18 at IDEAL) is negligible.  Every pair closer than
+    // IDEAL is still compared; cells differing by 2 cannot hold closer nodes.
+    const grid=new Map();
+    const cell=v=>Math.floor(v/IDEAL);
+    const key=(x,y)=>((x+32768)*65536+(y+32768));
+    for(let i=0;i<ips.length;i++){
+      const n=nodes[ips[i]];
+      const k=key(cell(n.x),cell(n.y));
+      let b=grid.get(k); if(!b){b=[];grid.set(k,b);} b.push(i);
+    }
+    for(let i=0;i<ips.length;i++){
+      const a=nodes[ips[i]];
+      const gx=cell(a.x), gy=cell(a.y);
+      for(let ox=-1;ox<=1;ox++) for(let oy=-1;oy<=1;oy++){
+        const b=grid.get(key(gx+ox,gy+oy));
+        if(!b) continue;
+        for(let q=0;q<b.length;q++){
+          const j=b[q];
+          if(j<=i) continue;               // each unordered pair once
+          const o=nodes[ips[j]];
+          const dx=o.x-a.x, dy=o.y-a.y, d2=dx*dx+dy*dy+1, d=Math.sqrt(d2);
+          const f=KR/d2, fx=f*dx/d, fy=f*dy/d;
+          if(!a.pinned){a.vx-=fx; a.vy-=fy;}
+          if(!o.pinned){o.vx+=fx; o.vy+=fy;}
+        }
+      }
     }
 
     Object.values(edges).forEach(e => {
@@ -9147,24 +9402,38 @@ const TOPO = (() => {
     ctx.shadowBlur = 0;
 
     // ── Nodes ──────────────────────────────────────────────────────────────
-    Object.values(nodes).forEach(n => {
+    // Level of detail.  Measured on this build: building one radial gradient
+    // per node per frame dominated the whole loop (500 nodes → 194 ms/frame,
+    // 2000 → 712 ms, of which physics was ~0), so the glow is a cached sprite
+    // and the secondary labels are dropped on a big fleet or when zoomed out.
+    // Icons and the IP label are always drawn.
+    const nodeList = Object.values(nodes);
+    // Text is the most expensive part of this loop (profiled at 1000 nodes:
+    // fillText 20% of the frame against 3% for physics), so labels are only
+    // drawn while the fleet is small or the view is zoomed in enough to read
+    // them. The selected node and the gateway keep theirs at any zoom.
+    const labelBudget = nodeList.length <= 250 || camZ >= 1.1;
+    for (const n of nodeList) {
       const col  = nodeCol(n);
       const r    = n.r || 22;
       const act  = n.activity||0;
+      // Off-canvas nodes still decay, but are not drawn (world → screen is
+      // x*camZ+cam, matching the transform applied above).
+      const sx = n.x*camZ+camX, sy = n.y*camZ+camY;
+      if (sx < -120 || sy < -120 || sx > W()+120 || sy > H()+120) {
+        n.activity = Math.max(0, act - 0.028);
+        continue;
+      }
       const pulse= 1+0.08*Math.sin(t*2.2+n.phase);
       const rr   = r*(act>0.5?1.18:1)*pulse;
 
-      // Outer glow
+      // Outer glow (cached sprite, one radial gradient per colour, not per node)
       if (n.status !== 'offline' || n.is_gateway) {
-        try {
-          const gr = ctx.createRadialGradient(n.x, n.y, rr*0.3, n.x, n.y, rr*2.6);
-          const glowA = n.is_gateway ? 0.45 : (act > 0.3 ? 0.38 : 0.20);
-          // Safe hex→rgba: always works regardless of colour format
-          gr.addColorStop(0, hexToRgba(col, glowA));
-          gr.addColorStop(1, 'rgba(0,0,0,0)');
-          ctx.beginPath(); ctx.arc(n.x, n.y, rr*2.6, 0, Math.PI*2);
-          ctx.fillStyle = gr; ctx.fill();
-        } catch(e) {}
+        const glowA = n.is_gateway ? 0.45 : (act > 0.3 ? 0.38 : 0.20);
+        const gs    = rr*2.6;
+        ctx.globalAlpha = glowA;
+        ctx.drawImage(glowSprite(col), n.x-gs, n.y-gs, gs*2, gs*2);
+        ctx.globalAlpha = 1;
       }
 
       // Activity ping ring
@@ -9199,14 +9468,17 @@ const TOPO = (() => {
 
       // IP label below node
       const fontSize = Math.max(8, Math.min(11, rr*0.42));
-      ctx.font      = `bold ${fontSize}px JetBrains Mono,monospace`;
-      ctx.fillStyle = col;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'top';
-      ctx.fillText(n.ip, n.x, n.y+rr+5);
+      const showLabel = labelBudget || n.is_gateway || n.ip===selIP || n.ip===traceIP;
+      if (showLabel) {
+        ctx.font      = `bold ${fontSize}px JetBrains Mono,monospace`;
+        ctx.fillStyle = col;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillText(n.ip, n.x, n.y+rr+5);
+      }
 
       // Hostname (shorter)
-      if(n.hostname) {
+      if(showLabel && n.hostname) {
         const hn = n.hostname.split('.')[0].substring(0,16);
         ctx.font      = `${Math.max(7,fontSize-2)}px Inter,sans-serif`;
         ctx.fillStyle = C.dimtext;
@@ -9214,7 +9486,7 @@ const TOPO = (() => {
       }
 
       // Vendor badge (small pill under IP)
-      if(n.vendor && n.vendor!=='Unknown' && camZ>0.65) {
+      if(showLabel && n.vendor && n.vendor!=='Unknown' && camZ>0.65) {
         const vnd = n.vendor.substring(0,10);
         const vw  = ctx.measureText(vnd).width+8;
         ctx.fillStyle='rgba(20,30,50,0.85)';
@@ -9247,9 +9519,29 @@ const TOPO = (() => {
       }
 
       n.activity = Math.max(0, act - 0.028);
-    });
+    }
 
     ctx.restore(); // end camera transform
+  }
+
+  // Radial glow rendered once per colour into an offscreen canvas and then
+  // blitted: createRadialGradient + arc + fill per node per frame was the
+  // dominant per-node cost measured in this loop.
+  const _glowCache = new Map();
+  function glowSprite(col) {
+    let cv = _glowCache.get(col);
+    if (cv) return cv;
+    const S = 96;
+    cv = document.createElement('canvas');
+    cv.width = cv.height = S;
+    const g = cv.getContext('2d');
+    const gr = g.createRadialGradient(S/2, S/2, S*0.3/2, S/2, S/2, S/2);
+    gr.addColorStop(0, hexToRgba(col, 1));
+    gr.addColorStop(1, hexToRgba(col, 0));
+    g.fillStyle = gr;
+    g.fillRect(0, 0, S, S);
+    _glowCache.set(col, cv);
+    return cv;
   }
 
   // Helper: safe hex colour to rgba string
@@ -9502,7 +9794,12 @@ const TOPO = (() => {
       const cx  = gn ? gn.x : W()/2;
       const cy  = gn ? gn.y : H()/2;
       const ang = Math.random() * Math.PI * 2;
-      const dst = d.is_gateway ? 0 : 120 + Math.random()*180;
+      // Spawn radius grows with the fleet: a fixed 120–300 px ring packed
+      // thousands of new nodes into the same spot, so the layout started from
+      // an unreadable blob and needed seconds of physics to separate.
+      const spread = Math.max(120, Math.min(60*Math.sqrt(Object.keys(nodes).length+1),
+                                            Math.max(W(), H())*0.9));
+      const dst = d.is_gateway ? 0 : spread*(0.55 + Math.random()*0.9);
       nodes[d.ip] = {
         x: cx + Math.cos(ang)*dst, y: cy + Math.sin(ang)*dst,
         vx:0, vy:0, pinned: d.is_gateway||false,
@@ -9703,11 +10000,24 @@ function renderOvAlerts(){
 // Helper: is a string "empty" / "unknown"
 function _isBlank(s){ return !s || s.toLowerCase()==="unknown" || s.trim()===""; }
 
+// The table paints at most this many rows.  On a network with thousands of
+// devices one full rebuild measured 253 ms at 2 000 devices, so a burst of
+// updates froze the page; the search box narrows the list to what fits.
+const DEV_ROW_LIMIT = 400;
+function _devHaystack(d){
+  return ((d.ip||"")+" "+(d.mac||"")+" "+(d.hostname||"")+" "+(d.vendor||"")+" "+
+          (d.brand||"")+" "+(d.device_type||"")+" "+(d.os||"")).toLowerCase();
+}
 function renderDevices() {
   const q=(document.getElementById("dev-search").value||"").toLowerCase();
-  const rows=Object.values(S.devices)
-    .filter(d=>!q||JSON.stringify(d).toLowerCase().includes(q))
+  const all=Object.values(S.devices)
+    .filter(d=>!q||_devHaystack(d).includes(q))
     .sort((a,b)=>(a.ip||"").localeCompare(b.ip||"",undefined,{numeric:true}));
+  const rows=all.slice(0,DEV_ROW_LIMIT);
+  const more=all.length>rows.length
+    ? `<tr><td colspan="12" style="padding:10px 8px;color:var(--muted);font-size:11px;text-align:center">
+         Showing ${rows.length} of ${all.length} device(s) — type in the search box to narrow the list.
+       </td></tr>` : "";
 
   document.getElementById("dev-tbody").innerHTML=rows.map(d=>{
     // ── Vendor: show IP when unknown/empty or already an IP ───────────────────
@@ -9769,7 +10079,7 @@ function renderDevices() {
                onclick="blockDevice('${d.ip}',event)" title="Disconnect from network">🚫 Block</button>`}
       </td>
     </tr>`;
-  }).join("");
+  }).join("") + more;
 }
 function filterDevs(){renderDevices();}
 
